@@ -151,7 +151,7 @@ fun ReviewScreen(
             ) {
                 val aiTag = if (ai.enabled && ai.hasApiKey) " + IA" else ""
                 BigButton(
-                    "Clasificar (MB$aiTag)",
+                    "Cascada gratis$aiTag",
                     Icons.Filled.AutoAwesome,
                     onClick = { vm.startClassification(useNetwork = true) },
                     modifier = Modifier.weight(1f),
@@ -471,13 +471,16 @@ fun TrackClassifyScreen(
 
         val currentGenres = remember(data.genresJson) { SourcedJson.decode(data.genresJson) }
         val currentSubs = remember(data.subgenresJson) { SourcedJson.decode(data.subgenresJson) }
+        val (initialGenres, initialSubs) = remember(data.genresJson, data.subgenresJson) {
+            Taxonomy.migrateLegacy(currentGenres.map { it.value }, currentSubs.map { it.value })
+        }
         val reasons = remember(data.reviewReasons) { SourcedJson.decodeReasons(data.reviewReasons) }
 
         var selectedGenres by remember(data.track.id, data.genresJson) {
-            mutableStateOf(currentGenres.map { it.value }.toSet())
+            mutableStateOf(initialGenres.toSet())
         }
         var selectedSubs by remember(data.track.id, data.subgenresJson) {
-            mutableStateOf(currentSubs.map { it.value }.toSet())
+            mutableStateOf(initialSubs.toSet())
         }
         var selectedCountry by remember(data.track.id, data.clsCountry) {
             mutableStateOf(data.clsCountry)
@@ -488,6 +491,20 @@ fun TrackClassifyScreen(
         var selectedDecade by remember(data.track.id, data.clsDecade) {
             mutableStateOf(data.clsDecade)
         }
+        var propagateToArtist by remember(data.track.id) { mutableStateOf(false) }
+
+        val mainArtistId = data.mainArtistId
+        var mainArtistName by remember(mainArtistId) { mutableStateOf(data.track.artistDisplay) }
+        androidx.compose.runtime.LaunchedEffect(mainArtistId) {
+            if (mainArtistId != null) {
+                val n = vm.artistName(mainArtistId)
+                if (n.isNotBlank()) mainArtistName = n
+            }
+        }
+        val artistTrackCount by remember(mainArtistId) {
+            if (mainArtistId != null) vm.observeMainArtistTrackCount(mainArtistId)
+            else kotlinx.coroutines.flow.flowOf(1)
+        }.collectAsState(1)
 
         val hasManual = currentGenres.any { it.source == DataSource.MANUAL } ||
             currentSubs.any { it.source == DataSource.MANUAL } ||
@@ -527,7 +544,7 @@ fun TrackClassifyScreen(
                 }
             }
 
-            // Mejora 1: Clasificar únicamente esta canción (Reglas + MusicBrainz + Gemini si Usar IA está activo)
+            // Clasificar únicamente esta canción (cascada gratuita: MB → Deezer → iTunes → Wikidata + IA si activa)
             if (isAnalyzing) {
                 Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh)) {
                     Row(
@@ -536,7 +553,7 @@ fun TrackClassifyScreen(
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
                         CircularProgressIndicator(modifier = Modifier.size(28.dp), strokeWidth = 3.dp)
-                        Text("Analizando esta canción (Reglas + MusicBrainz + IA si está activa)…",
+                        Text("Analizando (MusicBrainz → Deezer → iTunes → Wikidata)…",
                             style = MaterialTheme.typography.bodyMedium)
                     }
                 }
@@ -550,7 +567,7 @@ fun TrackClassifyScreen(
                 )
             }
 
-            // Mejora 2: Sección plegable «Último análisis» (3–5 líneas claras)
+            // Sección plegable «Último análisis» (3–5 líneas claras)
             Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)) {
                 Column(Modifier.fillMaxWidth()) {
                     Row(
@@ -678,18 +695,61 @@ fun TrackClassifyScreen(
                 }
             }
 
+            // Fase 4: Propagación manual por artista (100 % sin conexión)
+            if (mainArtistId != null && artistTrackCount > 1) {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
+                    modifier = Modifier.fillMaxWidth().clickable { propagateToArtist = !propagateToArtist },
+                ) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(12.dp),
+                        verticalAlignment = Alignment.Top,
+                    ) {
+                        Checkbox(checked = propagateToArtist, onCheckedChange = { propagateToArtist = it })
+                        Spacer(Modifier.width(6.dp))
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                "Aplicar país y género base a todas las canciones de $mainArtistName ($artistTrackCount canciones)",
+                                style = MaterialTheme.typography.bodyLarge,
+                            )
+                            Text(
+                                "Respeta la década y el subgénero individual que ya tenga cada canción.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+            }
+
             BigButton(
-                "Guardar corrección manual",
+                if (propagateToArtist && artistTrackCount > 1) "Guardar y aplicar a $artistTrackCount canciones"
+                else "Guardar corrección manual",
                 Icons.Filled.Check,
                 onClick = {
-                    vm.applyBatchTrackCorrection(
-                        trackIds = listOf(data.track.id),
-                        genres = selectedGenres.toList().takeIf { it.isNotEmpty() },
-                        subgenres = selectedSubs.toList().takeIf { it.isNotEmpty() || selectedGenres.isNotEmpty() },
-                        language = selectedLang,
-                        decade = selectedDecade,
-                        artistCountry = selectedCountry,
-                    )
+                    val gArg = selectedGenres.toList().takeIf { it.isNotEmpty() }
+                    val sArg = selectedSubs.toList().takeIf { it.isNotEmpty() || selectedGenres.isNotEmpty() }
+                    if (propagateToArtist && mainArtistId != null && artistTrackCount > 1) {
+                        vm.applyTrackManualWithArtistPropagation(
+                            trackId = data.track.id,
+                            artistId = mainArtistId,
+                            artistName = mainArtistName,
+                            genres = gArg,
+                            subgenres = sArg,
+                            language = selectedLang,
+                            decade = selectedDecade,
+                            artistCountry = selectedCountry,
+                        )
+                    } else {
+                        vm.applyBatchTrackCorrection(
+                            trackIds = listOf(data.track.id),
+                            genres = gArg,
+                            subgenres = sArg,
+                            language = selectedLang,
+                            decade = selectedDecade,
+                            artistCountry = selectedCountry,
+                        )
+                    }
                     onBack()
                 },
                 modifier = Modifier.fillMaxWidth(),

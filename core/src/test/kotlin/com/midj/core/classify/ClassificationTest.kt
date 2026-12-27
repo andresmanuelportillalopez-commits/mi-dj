@@ -389,4 +389,68 @@ class ClassificationTest {
         val restored = CorrectionsCodec.decode(raw)
         assertEquals(original, restored)
     }
+
+    // ---------- Fase 4: Cascada gratuita (Deezer, iTunes, Wikidata) ----------
+
+    @Test fun cascadaGratuitaResuelveConDeezerYWikidataSinIa() {
+        val artist = RuleClassifier.classifyArtist(
+            artistId = 50,
+            manual = null,
+            mb = MbArtistInfo(wikidataCountry = "PE", wikidataEntityId = "Q12345"),
+        )
+        val res = RuleClassifier.classifyTrack(
+            input = track(500, tagGenres = listOf("Latin"), artistId = 50, decadeFromDate = null, decadeConfirmed = false),
+            manualTrack = null,
+            artistClass = artist,
+            mbTrack = null,
+            externalTrack = ExternalTrackInfo(deezerGenres = listOf("Cumbia"), deezerYear = 2008),
+        )
+        assertEquals(listOf("cumbia"), res.genres.map { it.value })
+        assertEquals(DataSource.DEEZER, res.genres.first().source)
+        assertEquals("PE", res.country?.value)
+        assertEquals(DataSource.WIKIDATA, res.country?.source)
+        assertEquals(2000, res.decade?.value)
+        assertEquals(DataSource.DEEZER, res.decade?.source)
+        assertFalse(res.isDifficult)
+        assertFalse(res.needsReview)
+    }
+
+    @Test fun itunesActuaComoRespaldoCuandoFaltanMbYDeezer() {
+        val artist = RuleClassifier.classifyArtist(
+            artistId = 51,
+            manual = null,
+            mb = MbArtistInfo(wikidataCountry = "RU", wikidataGenres = listOf("Brutal Death Metal")),
+        )
+        val res = RuleClassifier.classifyTrack(
+            input = track(501, tagGenres = emptyList(), artistId = 51, decadeFromDate = null, decadeConfirmed = false),
+            manualTrack = null,
+            artistClass = artist,
+            mbTrack = null,
+            externalTrack = ExternalTrackInfo(itunesGenres = listOf("Heavy Metal"), itunesYear = 2012),
+        )
+        assertEquals(listOf("metal"), res.genres.map { it.value })
+        assertEquals(listOf("heavy_metal"), res.subgenres.map { it.value })
+        assertEquals(DataSource.ITUNES, res.genres.first().source)
+        assertEquals("RU", res.country?.value)
+        assertEquals(DataSource.WIKIDATA, res.country?.source)
+        assertEquals(2010, res.decade?.value)
+        assertEquals(DataSource.ITUNES, res.decade?.source)
+    }
+
+    @Test fun wikidataResuelveMetalExtremoSinMezclarConRock() {
+        val artist = RuleClassifier.classifyArtist(
+            artistId = 52,
+            manual = null,
+            mb = MbArtistInfo(wikidataCountry = "RU", wikidataGenres = listOf("Slamming brutal death metal")),
+        )
+        val res = RuleClassifier.classifyTrack(
+            input = track(502, tagGenres = emptyList(), artistId = 52),
+            manualTrack = null,
+            artistClass = artist,
+            mbTrack = null,
+        )
+        assertEquals(listOf("metal"), res.genres.map { it.value })
+        assertEquals(listOf("extreme_metal"), res.subgenres.map { it.value })
+        assertEquals(DataSource.WIKIDATA, res.genres.first().source)
+    }
 }

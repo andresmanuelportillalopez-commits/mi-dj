@@ -76,6 +76,9 @@ object FilterEngine {
                         OriginFilter.MANUAL -> DataSource.MANUAL in t.sources
                         OriginFilter.TAG -> DataSource.TAG in t.sources
                         OriginFilter.MUSICBRAINZ -> DataSource.MUSICBRAINZ in t.sources
+                        OriginFilter.DEEZER -> DataSource.DEEZER in t.sources
+                        OriginFilter.ITUNES -> DataSource.ITUNES in t.sources
+                        OriginFilter.WIKIDATA -> DataSource.WIKIDATA in t.sources
                         OriginFilter.AI -> DataSource.AI in t.sources
                         OriginFilter.NEEDS_REVIEW -> t.needsReview
                     }

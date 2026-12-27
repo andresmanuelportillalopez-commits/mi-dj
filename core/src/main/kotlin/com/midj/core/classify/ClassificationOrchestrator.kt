@@ -136,6 +136,7 @@ class ClassificationOrchestrator(
         onSaveArtist: suspend (ArtistClassification) -> Unit,
         onSaveTracks: suspend (List<TrackClassification>) -> Unit,
         onProgress: suspend (phase: String, done: Int, total: Int) -> Unit = { _, _, _ -> },
+        externalTracks: Map<Long, ExternalTrackInfo> = emptyMap(),
     ): ClassificationSummary {
         // 1. Clasificar artistas por reglas (país).
         val artistIds = tracks.mapNotNull { it.mainArtistId }.distinct()
@@ -155,6 +156,7 @@ class ClassificationOrchestrator(
                 manualTrack = manualTracks[t.trackId],
                 artistClass = t.mainArtistId?.let { artistClasses[it] },
                 mbTrack = mbTracks[t.trackId],
+                externalTrack = externalTracks[t.trackId],
             )
             results[t.trackId] = res
             if (idx % 50 == 0 || idx == tracks.lastIndex) onProgress("Reglas", idx + 1, tracks.size)

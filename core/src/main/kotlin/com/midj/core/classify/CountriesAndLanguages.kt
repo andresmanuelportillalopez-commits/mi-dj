@@ -46,6 +46,13 @@ object Countries {
         CountryOption("IE", "Irlanda"),
         CountryOption("BE", "Bélgica"),
         CountryOption("NO", "Noruega"),
+        CountryOption("FI", "Finlandia"),
+        CountryOption("DK", "Dinamarca"),
+        CountryOption("RU", "Rusia"),
+        CountryOption("PL", "Polonia"),
+        CountryOption("UA", "Ucrania"),
+        CountryOption("CH", "Suiza"),
+        CountryOption("AT", "Austria"),
         CountryOption("NG", "Nigeria"),
         CountryOption("ZA", "Sudáfrica"),
     )

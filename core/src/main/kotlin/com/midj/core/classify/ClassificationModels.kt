@@ -1,10 +1,13 @@
 package com.midj.core.classify
 
-/** Origen de cada dato guardado (regla 7). */
+/** Origen de cada dato guardado (regla 7 + cascada gratuita Fase 4). */
 enum class DataSource(val label: String) {
     MANUAL("Manual"),
     TAG("Etiqueta"),
     MUSICBRAINZ("MusicBrainz"),
+    DEEZER("Deezer"),
+    ITUNES("iTunes"),
+    WIKIDATA("Wikidata"),
     AI("IA"),
 }
 
@@ -65,12 +68,23 @@ data class MbTrackInfo(
     val mainArtistMbid: String? = null,
 )
 
-/** Datos obtenidos de MusicBrainz para el artista (país y géneros). */
+/** Evidencia externa gratuita de canción (Deezer / iTunes). */
+data class ExternalTrackInfo(
+    val deezerGenres: List<String> = emptyList(),
+    val deezerYear: Int? = null,
+    val itunesGenres: List<String> = emptyList(),
+    val itunesYear: Int? = null,
+)
+
+/** Datos obtenidos de MusicBrainz y Wikidata para el artista (país y géneros). */
 data class MbArtistInfo(
     val mbid: String? = null,
     val country: String? = null,
     val genres: List<String> = emptyList(),
     val ambiguous: Boolean = false,
+    val wikidataCountry: String? = null,
+    val wikidataGenres: List<String> = emptyList(),
+    val wikidataEntityId: String? = null,
 )
 
 data class ArtistClassification(
@@ -79,6 +93,9 @@ data class ArtistClassification(
     val country: SourcedValue<String>?,
     val mbGenres: List<String>,
     val ambiguous: Boolean,
+    val wdCountry: String? = null,
+    val wdGenres: List<String> = emptyList(),
+    val wdEntityId: String? = null,
 )
 
 data class TrackClassification(

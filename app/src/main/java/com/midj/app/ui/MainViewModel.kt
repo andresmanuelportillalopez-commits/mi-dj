@@ -22,6 +22,7 @@ import com.midj.app.data.TrackEntity
 import com.midj.app.data.TrackWithClass
 import com.midj.app.playback.PlayerConnection
 import com.midj.app.scan.ScanWorker
+import com.midj.core.Taxonomy
 import com.midj.core.TextNorm
 import com.midj.core.classify.DataSource
 import com.midj.core.filter.CommandParser
@@ -175,6 +176,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private fun toFilterable(twc: TrackWithClass, artistNorms: Set<String>): FilterableTrack {
         val g = SourcedJson.decode(twc.genresJson)
         val s = SourcedJson.decode(twc.subgenresJson)
+        val (migG, migS) = Taxonomy.migrateLegacy(g.map { it.value }, s.map { it.value })
         val srcs = LinkedHashSet<DataSource>()
         g.forEach { srcs += it.source }
         s.forEach { srcs += it.source }
@@ -188,8 +190,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             album = twc.track.album,
             artistDisplay = twc.track.artistDisplay,
             allArtistsNormalized = allArtists,
-            genres = g.map { it.value }.toSet(),
-            subgenres = s.map { it.value }.toSet(),
+            genres = migG.toSet(),
+            subgenres = migS.toSet(),
             country = twc.clsCountry,
             language = twc.clsLanguage,
             decade = twc.clsDecade,
@@ -248,6 +250,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun tracksOfAlbum(album: String, albumArtist: String?) = dao.tracksOfAlbum(album, albumArtist)
     suspend fun artistName(id: Long) = dao.artist(id)?.name ?: ""
     fun observeTrackWithClass(trackId: Long): Flow<TrackWithClass?> = clsDao.observeTrackWithClass(trackId)
+    fun observeMainArtistTrackCount(artistId: Long): Flow<Int> = clsDao.observeMainArtistTrackCount(artistId)
     fun trackWithClassSnapshot(trackId: Long): TrackWithClass? =
         allTracksWithClass.value.firstOrNull { it.track.id == trackId }
 
@@ -267,7 +270,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun startClassification(useNetwork: Boolean) = ClassifyWorker.start(getApplication(), useNetwork)
     fun cancelClassification() = ClassifyWorker.cancel(getApplication())
 
-    /** Mejora 1: clasifica únicamente UNA canción (Reglas + MusicBrainz + Gemini si Usar IA está activo). */
+    /** Clasifica únicamente UNA canción con la cascada gratuita (+ Gemini solo si Usar IA está activo). */
     fun classifySingleTrack(trackId: Long) {
         if (singleClassifyingTrackId.value != null) return
         singleClassifyingTrackId.value = trackId
@@ -285,9 +288,34 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** Propaga país y género base a todas las canciones del artista principal (100 % sin conexión). */
+    fun applyTrackManualWithArtistPropagation(
+        trackId: Long,
+        artistId: Long?,
+        artistName: String,
+        genres: List<String>?,
+        subgenres: List<String>?,
+        language: String?,
+        decade: Int?,
+        artistCountry: String?,
+    ) {
+        viewModelScope.launch {
+            val count = withContext(Dispatchers.IO) {
+                midj.classifier.saveTrackManualWithArtistPropagation(
+                    trackId, artistId, genres, subgenres, language, decade, artistCountry
+                )
+            }
+            _events.tryEmit(UndoMessage("Corrección manual aplicada a $count canciones de $artistName."))
+        }
+    }
+
     // ---------- Chips de Mi DJ ----------
     fun toggleGenreChip(id: String) = updateChips { f ->
-        f.copy(genres = if (id in f.genres) f.genres - id else f.genres + id)
+        val nextGenres = if (id in f.genres) f.genres - id else f.genres + id
+        // Mantiene solo los subgéneros cuyos géneros padre sigan seleccionados.
+        val nextSubs = if (nextGenres.isEmpty()) emptySet()
+        else f.subgenres.filter { sub -> Taxonomy.parentOf(sub) in nextGenres }.toSet()
+        f.copy(genres = nextGenres, subgenres = nextSubs)
     }
 
     fun toggleSubgenreChip(id: String) = updateChips { f ->

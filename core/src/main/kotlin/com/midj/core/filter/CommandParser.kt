@@ -94,8 +94,14 @@ object CommandParser {
         "origen manual" to OriginFilter.MANUAL,
         "origen etiqueta" to OriginFilter.TAG,
         "origen musicbrainz" to OriginFilter.MUSICBRAINZ,
+        "origen deezer" to OriginFilter.DEEZER,
+        "origen itunes" to OriginFilter.ITUNES,
+        "origen wikidata" to OriginFilter.WIKIDATA,
         "origen ia" to OriginFilter.AI,
         "musicbrainz" to OriginFilter.MUSICBRAINZ,
+        "deezer" to OriginFilter.DEEZER,
+        "itunes" to OriginFilter.ITUNES,
+        "wikidata" to OriginFilter.WIKIDATA,
     )
 
     private val decadePatterns: List<Pair<Regex, Int>> = listOf(

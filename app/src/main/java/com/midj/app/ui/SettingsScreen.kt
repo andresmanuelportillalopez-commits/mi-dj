@@ -112,7 +112,7 @@ fun SettingsScreen(
                     style = MaterialTheme.typography.bodyLarge,
                 )
                 Text(
-                    "Primero aplica correcciones manuales, etiquetas y MusicBrainz (1 consulta/s). La IA solo se usa en canciones difíciles si la activas abajo.",
+                    "Cascada gratuita sin clave API: MusicBrainz → Deezer → iTunes → Wikidata (1 vez por artista) + reglas locales. Gemini es opcional y está desactivado por defecto.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -124,7 +124,7 @@ fun SettingsScreen(
                             color = MaterialTheme.colorScheme.primary)
                     }
                     BigButton(
-                        "Clasificar ahora (MusicBrainz + reglas)",
+                        "Clasificar ahora (cascada gratuita)",
                         Icons.Filled.AutoAwesome,
                         onClick = { vm.startClassification(useNetwork = true) },
                         modifier = Modifier.fillMaxWidth(),

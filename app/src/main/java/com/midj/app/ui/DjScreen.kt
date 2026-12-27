@@ -101,23 +101,20 @@ fun DjScreen(
     var showSaveDialog by remember { mutableStateOf(false) }
 
     val quickGenres = remember {
-        listOf("cumbia", "salsa", "merengue", "bachata", "reggaeton", "rock", "pop",
-            "folklore_andino", "criolla", "vallenato", "regional_mexicano", "balada", "bolero", "electronica")
-            .mapNotNull { Taxonomy.genre(it) }
+        listOf(
+            "metal", "rock", "cumbia", "salsa", "folklore_andino", "electronica",
+            "merengue", "bachata", "pop", "urbano_reggaeton", "balada", "bandas_sonoras_clasica",
+            "criolla", "bolero", "vallenato", "regional_mexicano",
+        ).mapNotNull { Taxonomy.genre(it) }
     }
-    val subgenreOptions = remember(chips.genres) {
-        if (chips.genres.isNotEmpty()) {
-            chips.genres.mapNotNull { Taxonomy.genre(it) }.flatMap { it.subgenres }
-        } else {
-            listOf("chicha", "salsa_dura", "salsa_romantica", "cumbia_sonidera", "cumbia_villera",
-                "cumbia_colombiana_clasica", "huayno", "vals_criollo", "rock_en_espanol")
-                .mapNotNull { id ->
-                    Taxonomy.parentOf(id)?.let { p -> Taxonomy.genre(p)?.subgenres?.firstOrNull { it.id == id } }
-                }
-        }
+    // Fila contextual: solo muestra subgéneros cuando hay 1 o más géneros principales seleccionados.
+    val activeGenreIds = effective.genres
+    val contextualSubgenres = remember(activeGenreIds) {
+        if (activeGenreIds.isEmpty()) emptyList()
+        else activeGenreIds.mapNotNull { Taxonomy.genre(it) }.flatMap { it.subgenres }.distinctBy { it.id }
     }
     val quickCountries = remember {
-        listOf("PE", "CO", "MX", "PR", "AR", "CU", "DO", "VE", "CL", "EC", "ES", "US", "GB", "BR")
+        listOf("PE", "AR", "CO", "MX", "PR", "CU", "DO", "VE", "CL", "EC", "ES", "US", "GB", "RU", "BR", "DE", "SE")
             .map { code -> code to (Countries.name(code) ?: code) }
     }
 
@@ -163,7 +160,7 @@ fun DjScreen(
                     OutlinedTextField(
                         value = query,
                         onValueChange = { vm.djQuery.value = it },
-                        placeholder = { Text("Ej.: cumbia peruana, salsa sin Marc Anthony") },
+                        placeholder = { Text("Ej.: rock de perú y argentina, cumbia sin grupo 5") },
                         trailingIcon = {
                             if (query.isNotEmpty()) {
                                 IconButton(onClick = { vm.djQuery.value = "" }) {
@@ -209,7 +206,7 @@ fun DjScreen(
                 }
             }
 
-            // Chips rápidos de Género, País y Origen
+            // Chips multiselección: OR dentro de cada fila, AND entre filas distintas.
             item {
                 Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -221,6 +218,19 @@ fun DjScreen(
                                 onClick = { vm.toggleGenreChip(g.id) },
                                 label = { Text(g.name) },
                             )
+                        }
+                    }
+                    // Fila contextual de subgéneros: aparece automáticamente solo al marcar 1 o más géneros.
+                    if (contextualSubgenres.isNotEmpty()) {
+                        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            contextualSubgenres.forEach { s ->
+                                FilterChip(
+                                    selected = s.id in chips.subgenres,
+                                    onClick = { vm.toggleSubgenreChip(s.id) },
+                                    label = { Text(s.name) },
+                                )
+                            }
                         }
                     }
                     Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
@@ -244,14 +254,14 @@ fun DjScreen(
                         }
                     }
 
-                    // Expandible: Subgéneros, Idioma y Década
+                    // Expandible: Idioma y Década
                     Row(
                         Modifier.fillMaxWidth().clickable { showMoreChips = !showMoreChips }.padding(vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            if (showMoreChips) "Ocultar subgénero, idioma y década"
-                            else "Más filtros (subgénero, idioma, década)",
+                            if (showMoreChips) "Ocultar idioma y década"
+                            else "Más filtros (idioma y década)",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.secondary,
                             modifier = Modifier.weight(1f),
@@ -261,17 +271,6 @@ fun DjScreen(
                     }
 
                     if (showMoreChips) {
-                        Text("Subgénero", style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            subgenreOptions.forEach { s ->
-                                FilterChip(
-                                    selected = s.id in chips.subgenres,
-                                    onClick = { vm.toggleSubgenreChip(s.id) },
-                                    label = { Text(s.name) },
-                                )
-                            }
-                        }
                         Text("Idioma", style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant)
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

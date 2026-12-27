@@ -4,6 +4,7 @@ import androidx.room.withTransaction
 import com.midj.app.data.AppDatabase
 import com.midj.app.data.ArtistClassificationEntity
 import com.midj.app.data.ArtistManualEntity
+import com.midj.app.data.ExternalTrackCacheEntity
 import com.midj.app.data.MbTrackCacheEntity
 import com.midj.app.data.SettingsRepository
 import com.midj.app.data.SourcedJson
@@ -21,6 +22,7 @@ import com.midj.core.classify.CorrectionsCodec
 import com.midj.core.classify.CorrectionsExport
 import com.midj.core.classify.Countries
 import com.midj.core.classify.DataSource
+import com.midj.core.classify.ExternalTrackInfo
 import com.midj.core.classify.Languages
 import com.midj.core.classify.ManualArtistOverride
 import com.midj.core.classify.ManualTrackOverride
@@ -35,9 +37,9 @@ import com.midj.core.classify.TrackInput
 
 /**
  * Puente entre Room y el motor puro de `:core`:
- * - Correcciones manuales (individuales o en lote por canciones/artistas).
- * - Clasificación de UNA sola canción (Reglas + MusicBrainz + Gemini opcional) con traza detallada.
- * - Recálculo inmediato sin red tras cualquier edición manual.
+ * - Cascada gratuita (MusicBrainz → Deezer → iTunes → Wikidata) + Gemini opcional.
+ * - Clasificación de 1 sola canción con traza clara en `analysisLog` y `AnalysisRunLog`.
+ * - Propagación manual de país + género base a todo el catálogo de un artista (100 % sin conexión).
  * - Exportación e importación de correcciones en JSON.
  */
 class ClassificationRepository(private val db: AppDatabase) {
@@ -62,7 +64,11 @@ class ClassificationRepository(private val db: AppDatabase) {
             analysisLog = analysisLog,
         )
 
-    fun toArtistEntity(ac: ArtistClassification, prevQueriedAt: Long): ArtistClassificationEntity =
+    fun toArtistEntity(
+        ac: ArtistClassification,
+        prevMbQueriedAt: Long,
+        prevWdQueriedAt: Long,
+    ): ArtistClassificationEntity =
         ArtistClassificationEntity(
             artistId = ac.artistId,
             mbid = ac.mbid,
@@ -70,14 +76,21 @@ class ClassificationRepository(private val db: AppDatabase) {
             countrySource = ac.country?.source?.name,
             mbGenres = ac.mbGenres.joinToString("\u001F"),
             mbAmbiguous = ac.ambiguous,
-            mbQueriedAt = prevQueriedAt,
+            mbQueriedAt = prevMbQueriedAt,
+            wdCountry = ac.wdCountry,
+            wdGenres = ac.wdGenres.joinToString("\u001F"),
+            wdQueriedAt = prevWdQueriedAt,
+            wdEntityId = ac.wdEntityId,
         )
 
     fun parseManualTrack(e: TrackManualEntity?): ManualTrackOverride? {
         if (e == null) return null
+        val rawG = e.genres.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+        val rawS = e.subgenres.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+        val (migG, migS) = Taxonomy.migrateLegacy(rawG, rawS)
         return ManualTrackOverride(
-            genres = e.genres.split(',').map { it.trim() }.filter { it.isNotEmpty() },
-            subgenres = e.subgenres.split(',').map { it.trim() }.filter { it.isNotEmpty() },
+            genres = migG,
+            subgenres = migS,
             language = e.language,
             decade = e.decade,
         )
@@ -91,6 +104,16 @@ class ClassificationRepository(private val db: AppDatabase) {
         )
     }
 
+    fun parseExternalTrack(e: ExternalTrackCacheEntity?): ExternalTrackInfo? {
+        if (e == null) return null
+        return ExternalTrackInfo(
+            deezerGenres = e.deezerGenres.split('\u001F').filter { it.isNotBlank() },
+            deezerYear = e.deezerYear,
+            itunesGenres = e.itunesGenres.split('\u001F').filter { it.isNotBlank() },
+            itunesYear = e.itunesYear,
+        )
+    }
+
     fun parseMbArtist(e: ArtistClassificationEntity?): MbArtistInfo? {
         if (e == null) return null
         val mbCountry = if (e.countrySource == DataSource.MUSICBRAINZ.name) e.country else null
@@ -99,6 +122,9 @@ class ClassificationRepository(private val db: AppDatabase) {
             country = mbCountry,
             genres = e.mbGenres.split('\u001F').filter { it.isNotBlank() },
             ambiguous = e.mbAmbiguous,
+            wikidataCountry = e.wdCountry,
+            wikidataGenres = e.wdGenres.split('\u001F').filter { it.isNotBlank() },
+            wikidataEntityId = e.wdEntityId,
         )
     }
 
@@ -138,8 +164,12 @@ class ClassificationRepository(private val db: AppDatabase) {
     }
 
     /**
-     * Clasifica UNA sola canción (Reglas + MusicBrainz fresco si hay internet + Gemini si está activado
-     * y la canción es difícil), guardando un log conciso (3–5 líneas) en la canción y en `runLog`.
+     * Clasifica UNA sola canción usando la cascada gratuita completa:
+     *   1.º MusicBrainz (ISRC `inc=artist-credits` + artista MBID / búsqueda estricta)
+     *   2.º Deezer (si aún falta género o década)
+     *   3.º iTunes (si aún falta género o década)
+     *   4.º Wikidata (si al artista aún le falta país o género; cacheado por artista)
+     *   5.º Gemini (SOLO si sigue difícil Y «Usar IA» + clave + internet)
      */
     suspend fun classifySingleTrack(
         trackId: Long,
@@ -151,21 +181,32 @@ class ClassificationRepository(private val db: AppDatabase) {
         val links = dao.allArtistLinks().filter { it.trackId == trackId }
         val main = links.firstOrNull()
         val aiSettings = settings.aiNow()
-        val lines = ArrayList<String>(5)
+        val lines = ArrayList<String>(6)
 
         runLog.startNewRun("Análisis individual: ${track.title} — ${track.artistDisplay}")
 
         var mbTrackEntity = dao.mbTrackCache(trackId)
+        var extTrackEntity = dao.externalTrackCache(trackId)
         var artistEntity = main?.artistId?.let { dao.artistClass(it) }
         var discoveredMbid = mbTrackEntity?.mainArtistMbid
+        val manualTrack = parseManualTrack(dao.trackManual(trackId))
+        val manualArtist = main?.artistId?.let { dao.artistManual(it) }?.let { ManualArtistOverride(it.country) }
+        val input = buildTrackInput(track, main?.artistId, main?.artistName, links.map { it.artistName })
 
-        // 1. MusicBrainz (si hay internet)
+        fun currentArtistClass(): ArtistClassification? = main?.artistId?.let { aid ->
+            var ac = RuleClassifier.classifyArtist(aid, manualArtist, parseMbArtist(artistEntity))
+            if (ac.country == null && artistEntity?.country != null && artistEntity?.countrySource == DataSource.AI.name) {
+                ac = ac.copy(country = SourcedValue(artistEntity!!.country!!, DataSource.AI))
+            }
+            ac
+        }
+
         if (isOnline) {
+            // 1.º MusicBrainz
             val mb = MusicBrainzClient(aiSettings.mbContact)
             if (!track.isrc.isNullOrBlank()) {
                 val res = mb.lookupIsrc(track.isrc)
-                lines += res.trace
-                runLog.append(res.trace)
+                lines += res.trace; runLog.append(res.trace)
                 if (res.data != null) {
                     mbTrackEntity = MbTrackCacheEntity(
                         trackId = trackId,
@@ -176,20 +217,11 @@ class ClassificationRepository(private val db: AppDatabase) {
                     dao.upsertMbTrackCache(mbTrackEntity)
                     discoveredMbid = res.data.mainArtistMbid
                 }
-            } else {
-                val note = "Sin ISRC en el archivo; se buscará al artista en MusicBrainz."
-                lines += note
-                runLog.append(note)
             }
-
             if (main != null) {
-                val aRes = if (discoveredMbid != null) {
-                    mb.lookupArtistByMbid(discoveredMbid, main.artistName)
-                } else {
-                    mb.searchArtistByName(main.artistName)
-                }
-                lines += aRes.trace
-                runLog.append(aRes.trace)
+                val aRes = if (discoveredMbid != null) mb.lookupArtistByMbid(discoveredMbid, main.artistName)
+                else mb.searchArtistByName(main.artistName)
+                lines += aRes.trace; runLog.append(aRes.trace)
                 if (aRes.data != null) {
                     artistEntity = ArtistClassificationEntity(
                         artistId = main.artistId,
@@ -199,44 +231,114 @@ class ClassificationRepository(private val db: AppDatabase) {
                         mbGenres = aRes.data.genres.joinToString("\u001F"),
                         mbAmbiguous = aRes.data.ambiguous,
                         mbQueriedAt = System.currentTimeMillis(),
+                        wdCountry = artistEntity?.wdCountry,
+                        wdGenres = artistEntity?.wdGenres ?: "",
+                        wdQueriedAt = artistEntity?.wdQueriedAt ?: 0L,
+                        wdEntityId = artistEntity?.wdEntityId,
                     )
                     dao.upsertArtistClassification(artistEntity)
                 }
             }
+
+            var preview = RuleClassifier.classifyTrack(
+                input, manualTrack, currentArtistClass(), parseMbTrack(mbTrackEntity), parseExternalTrack(extTrackEntity)
+            )
+
+            // 2.º Deezer (si aún falta género o década)
+            if (preview.genres.isEmpty() || preview.decade == null) {
+                val dz = DeezerClient().lookupTrack(track.isrc, main?.artistName ?: track.artistDisplay, track.title)
+                lines += dz.trace; runLog.append(dz.trace)
+                extTrackEntity = ExternalTrackCacheEntity(
+                    trackId = trackId,
+                    deezerGenres = dz.genres.joinToString("\u001F"),
+                    deezerYear = dz.year,
+                    deezerQueriedAt = System.currentTimeMillis(),
+                    itunesGenres = extTrackEntity?.itunesGenres ?: "",
+                    itunesYear = extTrackEntity?.itunesYear,
+                    itunesQueriedAt = extTrackEntity?.itunesQueriedAt ?: 0L,
+                )
+                dao.upsertExternalTrackCache(extTrackEntity)
+                preview = RuleClassifier.classifyTrack(
+                    input, manualTrack, currentArtistClass(), parseMbTrack(mbTrackEntity), parseExternalTrack(extTrackEntity)
+                )
+            }
+
+            // 3.º iTunes (respaldo si aún falta género o década)
+            if (preview.genres.isEmpty() || preview.decade == null) {
+                val itRes = ItunesClient().lookupTrack(main?.artistName ?: track.artistDisplay, track.title)
+                lines += itRes.trace; runLog.append(itRes.trace)
+                extTrackEntity = ExternalTrackCacheEntity(
+                    trackId = trackId,
+                    deezerGenres = extTrackEntity?.deezerGenres ?: "",
+                    deezerYear = extTrackEntity?.deezerYear,
+                    deezerQueriedAt = extTrackEntity?.deezerQueriedAt ?: 0L,
+                    itunesGenres = itRes.genres.joinToString("\u001F"),
+                    itunesYear = itRes.year,
+                    itunesQueriedAt = System.currentTimeMillis(),
+                )
+                dao.upsertExternalTrackCache(extTrackEntity)
+                preview = RuleClassifier.classifyTrack(
+                    input, manualTrack, currentArtistClass(), parseMbTrack(mbTrackEntity), parseExternalTrack(extTrackEntity)
+                )
+            }
+
+            // 4.º Wikidata (país del artista y género principal si siguen pendientes)
+            if (main != null && (preview.country == null || preview.genres.isEmpty())) {
+                val wd = WikidataClient(aiSettings.mbContact).lookupArtist(main.artistName)
+                lines += wd.trace; runLog.append(wd.trace)
+                val prev = artistEntity
+                val chosenCountry = if (prev?.country != null && prev.countrySource == DataSource.MUSICBRAINZ.name) {
+                    prev.country
+                } else wd.country ?: prev?.country
+                val chosenSrc = if (prev?.country != null && prev.countrySource == DataSource.MUSICBRAINZ.name) {
+                    prev.countrySource
+                } else if (wd.country != null) DataSource.WIKIDATA.name else prev?.countrySource
+
+                artistEntity = ArtistClassificationEntity(
+                    artistId = main.artistId,
+                    mbid = prev?.mbid,
+                    country = chosenCountry,
+                    countrySource = chosenSrc,
+                    mbGenres = prev?.mbGenres ?: "",
+                    mbAmbiguous = prev?.mbAmbiguous == true,
+                    mbQueriedAt = prev?.mbQueriedAt ?: 0L,
+                    wdCountry = wd.country,
+                    wdGenres = wd.genres.joinToString("\u001F"),
+                    wdQueriedAt = System.currentTimeMillis(),
+                    wdEntityId = wd.entityId,
+                )
+                dao.upsertArtistClassification(artistEntity)
+            }
         } else {
             val note = "Sin internet: se aplican únicamente reglas locales y caché previa."
-            lines += note
-            runLog.append(note)
+            lines += note; runLog.append(note)
         }
 
-        // 2. Reglas locales (Manual > Etiqueta > MusicBrainz)
-        val manualTrack = parseManualTrack(dao.trackManual(trackId))
-        val manualArtist = main?.artistId?.let { dao.artistManual(it) }?.let { ManualArtistOverride(it.country) }
-        val artistClass = main?.artistId?.let { aid ->
-            var ac = RuleClassifier.classifyArtist(aid, manualArtist, parseMbArtist(artistEntity))
-            if (ac.country == null && artistEntity?.country != null && artistEntity?.countrySource == DataSource.AI.name) {
-                ac = ac.copy(country = SourcedValue(artistEntity!!.country!!, DataSource.AI))
-            }
-            dao.upsertArtistClassification(toArtistEntity(ac, artistEntity?.mbQueriedAt ?: 0L))
-            ac
+        // Evaluación final por reglas + cascada gratuita
+        val artistClass = currentArtistClass()
+        if (artistClass != null) {
+            dao.upsertArtistClassification(
+                toArtistEntity(artistClass, artistEntity?.mbQueriedAt ?: 0L, artistEntity?.wdQueriedAt ?: 0L)
+            )
         }
-        val input = buildTrackInput(track, main?.artistId, main?.artistName, links.map { it.artistName })
-        var cls = RuleClassifier.classifyTrack(input, manualTrack, artistClass, parseMbTrack(mbTrackEntity))
+        var cls = RuleClassifier.classifyTrack(
+            input, manualTrack, artistClass, parseMbTrack(mbTrackEntity), parseExternalTrack(extTrackEntity)
+        )
 
-        // 3. Gemini (solo si es difícil y Usar IA + clave + internet)
+        // 5.º Gemini (SOLO si sigue difícil y Usar IA + clave + internet)
         if (cls.isDifficult) {
             val apiKey = if (aiSettings.enabled && isOnline) settings.getGeminiApiKey() else null
             when {
                 !aiSettings.enabled -> {
-                    val note = "Gemini: no consultado (interruptor «Usar IA» desactivado)."
+                    val note = "Gemini: omitido (IA desactivada)."
                     lines += note; runLog.append(note)
                 }
                 !isOnline -> {
-                    val note = "Gemini: no consultado (sin internet)."
+                    val note = "Gemini: omitido (sin internet)."
                     lines += note; runLog.append(note)
                 }
                 apiKey.isNullOrBlank() -> {
-                    val note = "Gemini: no consultado (sin clave API en Ajustes)."
+                    val note = "Gemini: omitido (sin clave API)."
                     lines += note; runLog.append(note)
                 }
                 else -> {
@@ -260,43 +362,42 @@ class ClassificationRepository(private val db: AppDatabase) {
                             cls = merged
                             if (newArtistCountry != null && artistClass != null) {
                                 dao.upsertArtistClassification(
-                                    toArtistEntity(artistClass.copy(country = newArtistCountry, ambiguous = false),
-                                        artistEntity?.mbQueriedAt ?: 0L)
+                                    toArtistEntity(
+                                        artistClass.copy(country = newArtistCountry, ambiguous = false),
+                                        artistEntity?.mbQueriedAt ?: 0L,
+                                        artistEntity?.wdQueriedAt ?: 0L,
+                                    )
                                 )
                             }
                             val aiNote = when {
-                                pred == null -> "Gemini (${aiSettings.model}): sin predicción devuelta."
+                                pred == null -> "Gemini (${aiSettings.model}): sin predicción."
                                 pred.confidence < AiResultMerger.MIN_CONFIDENCE ->
-                                    "Gemini (${aiSettings.model}): descartada por baja confianza (${"%.2f".format(pred.confidence)})."
+                                    "Gemini (${aiSettings.model}): baja confianza (${"%.2f".format(pred.confidence)})."
                                 else -> "Gemini (${aiSettings.model}): aplicado (confianza ${"%.2f".format(pred.confidence)})."
                             }
                             lines += aiNote; runLog.append(aiNote)
                         }
                         is AiBatchResult.RateLimited -> {
                             cls = cls.copy(reviewReasons = cls.reviewReasons + ReviewReason.AI_RATE_LIMITED)
-                            val aiNote = "Gemini: límite HTTP 429 (reintento en ${resp.retryAfterSeconds ?: 30} s); se conservó lo confirmado."
+                            val aiNote = "Gemini: límite HTTP 429 (reintento en ${resp.retryAfterSeconds ?: 30} s)."
                             lines += aiNote; runLog.append(aiNote)
                         }
                         is AiBatchResult.Error -> {
-                            val aiNote = "Gemini: ${resp.message}"
-                            lines += aiNote; runLog.append(aiNote)
+                            lines += "Gemini: ${resp.message}"; runLog.append("Gemini: ${resp.message}")
                         }
                     }
                 }
             }
-        } else {
-            val note = "Gemini: omitido (resuelta por reglas locales / manual)."
-            lines += note; runLog.append(note)
         }
 
         val summaryLine = summarizeResult(cls)
         lines += summaryLine
         runLog.append(summaryLine)
 
-        val logText = lines.takeLast(5).joinToString("\n")
+        val logText = lines.takeLast(6).joinToString("\n")
         dao.upsertTrackClassifications(listOf(toEntity(cls, analysisLog = logText)))
 
-        // Si descubrimos país para el artista, actualizamos las demás canciones del mismo artista sin tocar sus logs.
+        // Propaga país descubierto del artista (MB / Wikidata / IA) a sus demás canciones sin tocar sus logs.
         if (main != null && cls.country != null) {
             val siblingIds = dao.trackIdsOfArtists(listOf(main.artistId)).filter { it != trackId }
             if (siblingIds.isNotEmpty()) recomputeRulesOnly(siblingIds)
@@ -305,9 +406,66 @@ class ClassificationRepository(private val db: AppDatabase) {
     }
 
     /**
-     * Aplica una corrección manual a una o varias canciones a la vez (regla 7 y 8).
-     * Los parámetros `null` conservan el valor manual previo de cada canción.
+     * Propagación manual por artista (Fase 4, 100 % sin conexión):
+     * Guarda la corrección completa en `trackId` y propaga el país del artista + género(s) base
+     * a TODAS las demás canciones donde `artistId` es el artista principal, conservando la década,
+     * idioma y subgénero individual que ya tenga cada tema.
+     * Devuelve el número total de canciones actualizadas.
      */
+    suspend fun saveTrackManualWithArtistPropagation(
+        trackId: Long,
+        artistId: Long?,
+        genres: List<String>?,
+        subgenres: List<String>?,
+        language: String?,
+        decade: Int?,
+        artistCountry: String?,
+    ): Int {
+        // 1. Guarda todos los campos editados en la canción actual.
+        saveBatchTrackCorrection(listOf(trackId), genres, subgenres, language, decade, artistCountry)
+        if (artistId == null) return 1
+
+        val now = System.currentTimeMillis()
+        val normCountry = Countries.normalize(artistCountry)
+        val baseGenres = buildList {
+            genres.orEmpty().filter { Taxonomy.genre(it) != null }.forEach { add(it) }
+            subgenres.orEmpty().mapNotNull { Taxonomy.parentOf(it) }.forEach { add(it) }
+        }.distinct()
+
+        val siblingIds = dao.mainArtistTrackIds(artistId).filter { it != trackId }
+
+        db.withTransaction {
+            if (normCountry != null) {
+                dao.upsertArtistManual(ArtistManualEntity(artistId, normCountry, now))
+            }
+            if (baseGenres.isNotEmpty()) {
+                val baseGenresCsv = baseGenres.joinToString(",")
+                for (sid in siblingIds) {
+                    val prev = dao.trackManual(sid)
+                    // Respeta el subgénero, idioma y década individual que ya tuviera cada canción.
+                    val keptSubs = prev?.subgenres.orEmpty().split(',').filter { s ->
+                        s.isNotBlank() && Taxonomy.parentOf(s) in baseGenres
+                    }.joinToString(",")
+                    dao.upsertTrackManual(
+                        TrackManualEntity(
+                            trackId = sid,
+                            genres = baseGenresCsv,
+                            subgenres = keptSubs,
+                            language = prev?.language,
+                            decade = prev?.decade,
+                            updatedAt = now,
+                        )
+                    )
+                }
+            }
+        }
+
+        val allAffected = (siblingIds + dao.trackIdsOfArtists(listOf(artistId)) + trackId).distinct()
+        recomputeRulesOnly(allAffected, listOf(artistId))
+        return siblingIds.size + 1
+    }
+
+    /** Aplica una corrección manual a una o varias canciones a la vez. */
     suspend fun saveBatchTrackCorrection(
         trackIds: List<Long>,
         genres: List<String>? = null,
@@ -364,7 +522,6 @@ class ClassificationRepository(private val db: AppDatabase) {
         recomputeRulesOnly(affectedTracks.toList())
     }
 
-    /** Aplica país manual a uno o varios artistas a la vez (regla 2 y 8) y recalcula sus canciones. */
     suspend fun saveBatchArtistCountry(artistIds: List<Long>, country: String) {
         val norm = Countries.normalize(country) ?: return
         if (artistIds.isEmpty()) return
@@ -376,13 +533,12 @@ class ClassificationRepository(private val db: AppDatabase) {
         recomputeRulesOnly(affected, artistIds)
     }
 
-    /** Quita la corrección manual de una canción y recalcula desde reglas/caché MB. */
     suspend fun clearTrackManual(trackId: Long) {
         dao.deleteTrackManual(trackId)
         recomputeRulesOnly(listOf(trackId))
     }
 
-    /** Recalcula localmente (sin internet ni IA) conservando el `analysisLog` previo de cada canción. */
+    /** Recalcula localmente (sin internet ni IA), migrando automáticamente registros heredados (ej. Metal). */
     suspend fun recomputeRulesOnly(trackIds: List<Long>? = null, extraArtistIds: List<Long> = emptyList()) {
         val tracks = if (trackIds == null) dao.allTracks() else dao.tracksByIds(trackIds)
         val linksByTrack = dao.allArtistLinks().groupBy { it.trackId }
@@ -390,6 +546,7 @@ class ClassificationRepository(private val db: AppDatabase) {
         val manualArtists = dao.allArtistManuals().associateBy { it.artistId }
         val existingArtists = dao.allArtistClasses().associateBy { it.artistId }
         val mbTracks = dao.allMbTrackCaches().associateBy { it.trackId }
+        val extTracks = dao.allExternalTrackCaches().associateBy { it.trackId }
         val prevTrackClasses = dao.allTrackClasses().associateBy { it.trackId }
 
         val artistIds = (tracks.mapNotNull { linksByTrack[it.id]?.firstOrNull()?.artistId } + extraArtistIds).distinct()
@@ -403,7 +560,9 @@ class ClassificationRepository(private val db: AppDatabase) {
                 ac = ac.copy(country = SourcedValue(prev.country, DataSource.AI))
             }
             artistClasses[aid] = ac
-            dao.upsertArtistClassification(toArtistEntity(ac, prev?.mbQueriedAt ?: 0L))
+            dao.upsertArtistClassification(
+                toArtistEntity(ac, prev?.mbQueriedAt ?: 0L, prev?.wdQueriedAt ?: 0L)
+            )
         }
 
         val updated = tracks.map { t ->
@@ -415,6 +574,7 @@ class ClassificationRepository(private val db: AppDatabase) {
                 manualTrack = parseManualTrack(manualTracks[t.id]),
                 artistClass = main?.artistId?.let { artistClasses[it] },
                 mbTrack = parseMbTrack(mbTracks[t.id]),
+                externalTrack = parseExternalTrack(extTracks[t.id]),
             )
             val prevLog = prevTrackClasses[t.id]?.analysisLog
             toEntity(res, analysisLog = prevLog ?: "Reglas locales: ${summarizeResult(res)}")
@@ -422,7 +582,6 @@ class ClassificationRepository(private val db: AppDatabase) {
         if (updated.isNotEmpty()) dao.upsertTrackClassifications(updated)
     }
 
-    /** Exporta únicamente las correcciones manuales del usuario (regla 8). Nunca exporta claves API. */
     suspend fun exportCorrectionsJson(): String {
         val artistsById = dao.allArtists().associateBy { it.id }
         val tracksById = dao.allTracks().associateBy { it.id }
@@ -434,13 +593,17 @@ class ClassificationRepository(private val db: AppDatabase) {
         }
         val trackItems = dao.allTrackManuals().mapNotNull { m ->
             val t = tracksById[m.trackId] ?: return@mapNotNull null
+            val (migG, migS) = Taxonomy.migrateLegacy(
+                m.genres.split(',').filter { it.isNotBlank() },
+                m.subgenres.split(',').filter { it.isNotBlank() },
+            )
             TrackCorrectionItem(
                 isrc = t.isrc,
                 fileName = t.fileName,
                 titleNormalized = TextNorm.normalize(t.title),
                 artistNormalized = TextNorm.normalize(t.artistDisplay),
-                genres = m.genres.split(',').filter { it.isNotBlank() },
-                subgenres = m.subgenres.split(',').filter { it.isNotBlank() },
+                genres = migG,
+                subgenres = migS,
                 language = m.language,
                 decade = m.decade,
             )
@@ -455,10 +618,6 @@ class ClassificationRepository(private val db: AppDatabase) {
         )
     }
 
-    /**
-     * Importa correcciones manuales desde JSON y recalcula las canciones afectadas.
-     * Devuelve (artistas aplicados, canciones aplicadas).
-     */
     suspend fun importCorrectionsJson(raw: String): Pair<Int, Int> {
         val data = CorrectionsCodec.decode(raw)
         val artistsByNorm = dao.allArtists().associateBy { it.normalized }
@@ -485,8 +644,7 @@ class ClassificationRepository(private val db: AppDatabase) {
                     ?: byFile[t.fileName.lowercase()]
                     ?: byTitleArtist[t.titleNormalized + "|" + t.artistNormalized]
                     ?: continue
-                val genres = t.genres.filter { Taxonomy.genre(it) != null }.distinct()
-                val subs = t.subgenres.filter { Taxonomy.parentOf(it) != null }.distinct()
+                val (genres, subs) = Taxonomy.migrateLegacy(t.genres, t.subgenres)
                 dao.upsertTrackManual(
                     TrackManualEntity(
                         trackId = target.id,

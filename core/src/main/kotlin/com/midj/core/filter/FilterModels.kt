@@ -35,6 +35,9 @@ enum class OriginFilter(val label: String) {
     MANUAL("Manual"),
     TAG("Etiqueta"),
     MUSICBRAINZ("MusicBrainz"),
+    DEEZER("Deezer"),
+    ITUNES("iTunes"),
+    WIKIDATA("Wikidata"),
     AI("IA"),
     NEEDS_REVIEW("Por revisar"),
 }

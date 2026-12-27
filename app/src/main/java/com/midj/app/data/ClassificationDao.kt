@@ -137,8 +137,29 @@ interface ClassificationDao {
     @Query("SELECT * FROM mb_track_cache WHERE trackId = :trackId")
     suspend fun mbTrackCache(trackId: Long): MbTrackCacheEntity?
 
+    @Query("SELECT * FROM external_track_cache")
+    suspend fun allExternalTrackCaches(): List<ExternalTrackCacheEntity>
+
+    @Query("SELECT * FROM external_track_cache WHERE trackId = :trackId")
+    suspend fun externalTrackCache(trackId: Long): ExternalTrackCacheEntity?
+
     @Query("SELECT DISTINCT ta.trackId FROM track_artist ta WHERE ta.artistId IN (:artistIds)")
     suspend fun trackIdsOfArtists(artistIds: List<Long>): List<Long>
+
+    /** Canciones donde este artista es el artista principal (para propagación manual por artista). */
+    @Query(
+        """SELECT t.id FROM track t
+           WHERE (SELECT ta.artistId FROM track_artist ta WHERE ta.trackId = t.id
+                  ORDER BY CASE WHEN ta.role = 'MAIN' THEN 0 ELSE 1 END, ta.artistId LIMIT 1) = :artistId"""
+    )
+    suspend fun mainArtistTrackIds(artistId: Long): List<Long>
+
+    @Query(
+        """SELECT COUNT(*) FROM track t
+           WHERE (SELECT ta.artistId FROM track_artist ta WHERE ta.trackId = t.id
+                  ORDER BY CASE WHEN ta.role = 'MAIN' THEN 0 ELSE 1 END, ta.artistId LIMIT 1) = :artistId"""
+    )
+    fun observeMainArtistTrackCount(artistId: Long): Flow<Int>
 
     @Query("SELECT * FROM track WHERE id IN (:ids)")
     suspend fun tracksByIds(ids: List<Long>): List<TrackEntity>
@@ -153,6 +174,9 @@ interface ClassificationDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertMbTrackCache(item: MbTrackCacheEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertExternalTrackCache(item: ExternalTrackCacheEntity)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertTrackManual(item: TrackManualEntity)

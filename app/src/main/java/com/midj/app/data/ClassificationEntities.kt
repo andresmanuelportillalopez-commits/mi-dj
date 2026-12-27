@@ -1,5 +1,6 @@
 package com.midj.app.data
 
+import androidx.room.ColumnInfo
 import androidx.room.Embedded
 import androidx.room.Entity
 import androidx.room.Index
@@ -66,7 +67,7 @@ data class TrackClassificationEntity(
     val analysisLog: String? = null,
 )
 
-/** País y caché de MusicBrainz por artista. */
+/** País y caché de MusicBrainz y Wikidata por artista (consultado una sola vez por artista). */
 @Entity(tableName = "artist_classification")
 data class ArtistClassificationEntity(
     @PrimaryKey val artistId: Long,
@@ -77,6 +78,10 @@ data class ArtistClassificationEntity(
     val mbGenres: String,
     val mbAmbiguous: Boolean,
     val mbQueriedAt: Long,
+    val wdCountry: String? = null,
+    @ColumnInfo(defaultValue = "") val wdGenres: String = "",
+    @ColumnInfo(defaultValue = "0") val wdQueriedAt: Long = 0L,
+    val wdEntityId: String? = null,
 )
 
 /** Caché de MusicBrainz por canción (vía ISRC). */
@@ -86,6 +91,18 @@ data class MbTrackCacheEntity(
     val recordingGenres: String,
     val mainArtistMbid: String?,
     val queriedAt: Long,
+)
+
+/** Caché gratuita de Deezer e iTunes por canción (Fase 4). */
+@Entity(tableName = "external_track_cache")
+data class ExternalTrackCacheEntity(
+    @PrimaryKey val trackId: Long,
+    val deezerGenres: String,
+    val deezerYear: Int?,
+    val deezerQueriedAt: Long,
+    val itunesGenres: String,
+    val itunesYear: Int?,
+    val itunesQueriedAt: Long,
 )
 
 /** Correcciones manuales por canción (siempre ganan sobre reglas, MB e IA). */

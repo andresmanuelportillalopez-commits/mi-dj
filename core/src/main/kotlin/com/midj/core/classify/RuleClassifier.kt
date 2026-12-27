@@ -3,13 +3,13 @@ package com.midj.core.classify
 import com.midj.core.Taxonomy
 
 /**
- * Clasificación por reglas (reglas 1, 2, 3, 4, 7 y 10).
- * 100 % determinista y sin IA:
- *  - Corrección manual siempre gana.
- *  - País por artista (Manual > MusicBrainz).
- *  - Género y subgénero por canción (Manual > Etiquetas + MB grabación > MB artista solo si tiene 1 único género).
+ * Clasificación por reglas y cascada gratuita (Fases 2 y 4):
+ *  - Corrección manual siempre gana (con normalización automática de IDs heredados, ej. Metal separado de Rock).
+ *  - País por artista: Manual > MusicBrainz > Wikidata.
+ *  - Género y subgénero por canción:
+ *      Manual > Etiquetas + MB grabación > Deezer > iTunes > MB/Wikidata artista (solo si tiene 1 único género).
  *  - Si el artista tiene varios géneros y la canción no tiene género propio → NO se asignan todos; queda "difícil".
- *  - Década por canción según DATE (Manual > DATE confirmado; reedición/recopilación → Por revisar).
+ *  - Década por canción: Manual > DATE confirmado > Deezer/iTunes (si faltaba DATE o ofrece año anterior a reedición).
  */
 object RuleClassifier {
 
@@ -20,9 +20,11 @@ object RuleClassifier {
     ): ArtistClassification {
         val manualCountry = Countries.normalize(manual?.country)
         val mbCountry = if (mb?.ambiguous == true) null else Countries.normalize(mb?.country)
+        val wdCountry = Countries.normalize(mb?.wikidataCountry)
         val country = when {
             manualCountry != null -> SourcedValue(manualCountry, DataSource.MANUAL)
             mbCountry != null -> SourcedValue(mbCountry, DataSource.MUSICBRAINZ)
+            wdCountry != null -> SourcedValue(wdCountry, DataSource.WIKIDATA)
             else -> null
         }
         return ArtistClassification(
@@ -30,7 +32,10 @@ object RuleClassifier {
             mbid = mb?.mbid,
             country = country,
             mbGenres = mb?.genres.orEmpty(),
-            ambiguous = mb?.ambiguous == true && manualCountry == null,
+            ambiguous = mb?.ambiguous == true && country == null,
+            wdCountry = wdCountry,
+            wdGenres = mb?.wikidataGenres.orEmpty(),
+            wdEntityId = mb?.wikidataEntityId,
         )
     }
 
@@ -39,33 +44,29 @@ object RuleClassifier {
         manualTrack: ManualTrackOverride?,
         artistClass: ArtistClassification?,
         mbTrack: MbTrackInfo?,
+        externalTrack: ExternalTrackInfo? = null,
     ): TrackClassification {
         val reasons = LinkedHashSet<ReviewReason>()
         val hints = LinkedHashSet<String>()
 
-        // ---------- 1. País (por artista) ----------
+        // ---------- 1. País (por artista: Manual > MusicBrainz > Wikidata) ----------
         val country = artistClass?.country
         if (country == null) {
             if (artistClass?.ambiguous == true) reasons += ReviewReason.CONFLICTING_COUNTRY
             else reasons += ReviewReason.NO_COUNTRY
         }
 
-        // ---------- 2. Década (por canción según DATE) ----------
-        val decade: SourcedValue<Int>? = when {
-            manualTrack?.decade != null -> SourcedValue(manualTrack.decade, DataSource.MANUAL)
-            input.decadeConfirmed && input.decadeFromDate != null ->
-                SourcedValue(input.decadeFromDate, DataSource.TAG)
-            else -> {
-                reasons += ReviewReason.DECADE_REVIEW
-                null
-            }
+        // ---------- 2. Década (por canción: Manual > DATE confirmado > Deezer > iTunes) ----------
+        val decade: SourcedValue<Int>? = resolveDecade(input, manualTrack, externalTrack)
+        if (decade == null) {
+            reasons += ReviewReason.DECADE_REVIEW
         }
 
         // ---------- 3. Idioma ----------
         val language: SourcedValue<String>? = Languages.normalize(manualTrack?.language)
             ?.let { SourcedValue(it, DataSource.MANUAL) }
 
-        // ---------- 4. Género y subgénero (por canción) ----------
+        // ---------- 4. Género y subgénero (por canción, con cascada gratuita) ----------
         val genres = LinkedHashMap<String, SourcedValue<String>>()
         val subgenres = LinkedHashMap<String, SourcedValue<String>>()
 
@@ -83,51 +84,72 @@ object RuleClassifier {
         }
 
         if (manualTrack != null && manualTrack.hasGenreOverride) {
-            manualTrack.genres.forEach { addGenre(it, DataSource.MANUAL) }
-            manualTrack.subgenres.forEach { addSubgenre(it, DataSource.MANUAL) }
+            val (migG, migS) = Taxonomy.migrateLegacy(manualTrack.genres, manualTrack.subgenres)
+            migG.forEach { addGenre(it, DataSource.MANUAL) }
+            migS.forEach { addSubgenre(it, DataSource.MANUAL) }
         } else {
             val tagParsed = parseGenreStrings(input.tagGenres)
             val mbRecParsed = parseGenreStrings(mbTrack?.recordingGenres.orEmpty())
+            val deezerParsed = parseGenreStrings(externalTrack?.deezerGenres.orEmpty())
+            val itunesParsed = parseGenreStrings(externalTrack?.itunesGenres.orEmpty())
 
             when {
                 tagParsed.genres.isNotEmpty() && mbRecParsed.genres.isNotEmpty() -> {
                     val overlap = tagParsed.genres intersect mbRecParsed.genres
                     if (overlap.isEmpty()) {
-                        // Etiqueta y MusicBrainz grabación se contradicen: no inventar, marcar difícil.
                         reasons += ReviewReason.CONFLICTING_GENRE
                         hints += tagParsed.genres
                         hints += mbRecParsed.genres
                     } else {
                         tagParsed.genres.forEach { addGenre(it, DataSource.TAG) }
                         tagParsed.subgenres.forEach { addSubgenre(it, DataSource.TAG) }
-                        // MB grabación puede aportar subgénero compatible con los géneros de la etiqueta.
                         mbRecParsed.subgenres.forEach { sub ->
-                            val parent = Taxonomy.parentOf(sub)
-                            if (parent in tagParsed.genres) addSubgenre(sub, DataSource.MUSICBRAINZ)
+                            if (Taxonomy.parentOf(sub) in tagParsed.genres) addSubgenre(sub, DataSource.MUSICBRAINZ)
                         }
                     }
                 }
                 tagParsed.genres.isNotEmpty() -> {
                     tagParsed.genres.forEach { addGenre(it, DataSource.TAG) }
                     tagParsed.subgenres.forEach { addSubgenre(it, DataSource.TAG) }
+                    // Deezer / iTunes pueden precisar con un subgénero compatible sin pisar la etiqueta.
+                    deezerParsed.subgenres.forEach { sub ->
+                        if (Taxonomy.parentOf(sub) in genres && sub !in subgenres) addSubgenre(sub, DataSource.DEEZER)
+                    }
+                    itunesParsed.subgenres.forEach { sub ->
+                        if (Taxonomy.parentOf(sub) in genres && sub !in subgenres) addSubgenre(sub, DataSource.ITUNES)
+                    }
                 }
                 mbRecParsed.genres.isNotEmpty() -> {
                     mbRecParsed.genres.forEach { addGenre(it, DataSource.MUSICBRAINZ) }
                     mbRecParsed.subgenres.forEach { addSubgenre(it, DataSource.MUSICBRAINZ) }
                 }
+                deezerParsed.genres.isNotEmpty() -> {
+                    deezerParsed.genres.forEach { addGenre(it, DataSource.DEEZER) }
+                    deezerParsed.subgenres.forEach { addSubgenre(it, DataSource.DEEZER) }
+                }
+                itunesParsed.genres.isNotEmpty() -> {
+                    itunesParsed.genres.forEach { addGenre(it, DataSource.ITUNES) }
+                    itunesParsed.subgenres.forEach { addSubgenre(it, DataSource.ITUNES) }
+                }
                 else -> {
-                    // Sin género propio de la canción → mirar géneros del artista (regla 2).
-                    val artistParsed = parseGenreStrings(artistClass?.mbGenres.orEmpty())
+                    // Sin género propio de la canción → géneros del artista (MusicBrainz > Wikidata; regla 2).
+                    val mbArtistParsed = parseGenreStrings(artistClass?.mbGenres.orEmpty())
+                    val wdArtistParsed = parseGenreStrings(artistClass?.wdGenres.orEmpty())
+                    val (artistParsed, artistSource) = if (mbArtistParsed.genres.isNotEmpty()) {
+                        mbArtistParsed to DataSource.MUSICBRAINZ
+                    } else {
+                        wdArtistParsed to DataSource.WIKIDATA
+                    }
                     when (artistParsed.genres.size) {
                         1 -> {
-                            artistParsed.genres.forEach { addGenre(it, DataSource.MUSICBRAINZ) }
+                            artistParsed.genres.forEach { addGenre(it, artistSource) }
                             if (artistParsed.subgenres.size == 1) {
-                                artistParsed.subgenres.forEach { addSubgenre(it, DataSource.MUSICBRAINZ) }
+                                artistParsed.subgenres.forEach { addSubgenre(it, artistSource) }
                             }
                         }
                         0 -> {
-                            reasons += if (tagParsed.tooGeneral) ReviewReason.TOO_GENERAL_GENRE
-                            else ReviewReason.NO_GENRE
+                            val general = tagParsed.tooGeneral || deezerParsed.tooGeneral || itunesParsed.tooGeneral
+                            reasons += if (general) ReviewReason.TOO_GENERAL_GENRE else ReviewReason.NO_GENRE
                         }
                         else -> {
                             // Regla 2: varios géneros del artista → NO asignar todos; canción difícil.
@@ -152,6 +174,27 @@ object RuleClassifier {
         )
     }
 
+    private fun resolveDecade(
+        input: TrackInput,
+        manualTrack: ManualTrackOverride?,
+        external: ExternalTrackInfo?,
+    ): SourcedValue<Int>? {
+        if (manualTrack?.decade != null) return SourcedValue(manualTrack.decade, DataSource.MANUAL)
+        if (input.decadeConfirmed && input.decadeFromDate != null) {
+            return SourcedValue(input.decadeFromDate, DataSource.TAG)
+        }
+        // Si faltaba DATE, o si Deezer/iTunes aporta un año válido anterior al de la reedición, lo usamos.
+        val dzYear = external?.deezerYear?.takeIf { it in 1900..2100 }
+        if (dzYear != null && (input.year == null || dzYear < input.year)) {
+            return SourcedValue(dzYear / 10 * 10, DataSource.DEEZER)
+        }
+        val itYear = external?.itunesYear?.takeIf { it in 1900..2100 }
+        if (itYear != null && (input.year == null || itYear < input.year)) {
+            return SourcedValue(itYear / 10 * 10, DataSource.ITUNES)
+        }
+        return null
+    }
+
     private data class ParsedGenres(
         val genres: Set<String>,
         val subgenres: Set<String>,
@@ -163,7 +206,6 @@ object RuleClassifier {
         val s = LinkedHashSet<String>()
         var tooGeneral = false
         for (raw in rawList) {
-            // Algunas etiquetas combinan varios valores separados por ';' o '/'.
             val parts = raw.split(';', ',').map { it.trim() }.filter { it.isNotEmpty() }
             for (p in parts) {
                 val m = Taxonomy.matchTag(p)

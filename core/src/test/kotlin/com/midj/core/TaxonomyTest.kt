@@ -6,7 +6,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** Regla 10: chicha está dentro de cumbia; aparece al pedir "cumbia" y también sola. */
+/** Regla 10 + Fase 4: chicha dentro de cumbia; Metal independiente de Rock; migración heredada. */
 class TaxonomyTest {
 
     @Test fun chichaEsHijaDeCumbia() {
@@ -15,14 +15,38 @@ class TaxonomyTest {
 
     @Test fun pedirCumbiaIncluyeChicha() {
         assertTrue(Taxonomy.matches(setOf("cumbia"), setOf("chicha"), genreFilter = "cumbia"))
-        // Aunque solo se guarde el subgénero, el género padre se deduce.
         assertTrue(Taxonomy.matches(emptySet(), setOf("chicha"), genreFilter = "cumbia"))
     }
 
     @Test fun pedirChichaSoloDaChicha() {
         assertTrue(Taxonomy.matches(setOf("cumbia"), setOf("chicha"), subgenreFilter = "chicha"))
         assertFalse(Taxonomy.matches(setOf("cumbia"), emptySet(), subgenreFilter = "chicha"))
-        assertFalse(Taxonomy.matches(setOf("cumbia"), setOf("cumbia_villera"), subgenreFilter = "chicha"))
+        assertFalse(Taxonomy.matches(setOf("cumbia"), setOf("cumbia_nortena"), subgenreFilter = "chicha"))
+    }
+
+    @Test fun metalEsGeneroIndependienteDeRock() {
+        val brutal = Taxonomy.matchTag("Brutal Death Metal")
+        assertEquals("metal", brutal.genreId)
+        assertEquals("extreme_metal", brutal.subgenreId)
+
+        val slam = Taxonomy.matchTag("Slamming Brutal Death Metal")
+        assertEquals("metal", slam.genreId)
+        assertEquals("extreme_metal", slam.subgenreId)
+
+        val thrash = Taxonomy.matchTag("Thrash Metal")
+        assertEquals("metal", thrash.genreId)
+        assertEquals("thrash_metal", thrash.subgenreId)
+
+        // Una pista de Metal NO aparece al pedir Rock, y Rock NO aparece al pedir Metal.
+        assertFalse(Taxonomy.matches(setOf("metal"), setOf("extreme_metal"), genreFilter = "rock"))
+        assertTrue(Taxonomy.matches(setOf("metal"), setOf("extreme_metal"), genreFilter = "metal"))
+        assertFalse(Taxonomy.matches(setOf("rock"), setOf("hard_rock"), genreFilter = "metal"))
+    }
+
+    @Test fun migracionHeredadaSeparaRockYMetal() {
+        val (genres, subs) = Taxonomy.migrateLegacy(listOf("rock"), listOf("metal"))
+        assertEquals(listOf("metal"), genres)
+        assertTrue(subs.isEmpty())
     }
 
     @Test fun fusionApareceEnCadaGenero() {
@@ -59,6 +83,6 @@ class TaxonomyTest {
     }
 
     @Test fun acentosYMayusculas() {
-        assertEquals("reggaeton", Taxonomy.matchTag("REGUETÓN").genreId)
+        assertEquals("urbano_reggaeton", Taxonomy.matchTag("REGUETÓN").genreId)
     }
 }
