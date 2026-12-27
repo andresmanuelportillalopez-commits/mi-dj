@@ -185,7 +185,7 @@ object Taxonomy {
         Genre(
             id = "balada",
             name = "Balada",
-            aliases = listOf("balada romantica", "baladas", "balada pop", "romantica", "r&b", "rnb", "soul", "funk"),
+            aliases = listOf("balada romantica", "baladas", "balada pop", "r&b", "rnb", "soul", "funk"),
         ),
         Genre(
             id = "bandas_sonoras_clasica",

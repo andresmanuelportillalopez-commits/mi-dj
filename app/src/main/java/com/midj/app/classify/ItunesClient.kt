@@ -13,17 +13,18 @@ import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.net.SocketTimeoutException
 import java.util.concurrent.TimeUnit
 
 data class ItunesTrackResult(
     val genres: List<String>,
     val year: Int?,
     val trace: String,
+    val stats: HttpStats = HttpStats(),
 )
 
 /**
- * Cliente gratuito de iTunes Search API (sin clave API) como respaldo para género (`primaryGenreName`)
- * y año (`releaseDate`). Usa coincidencia estricta por artista y título y pausa respetuosa.
+ * Cliente gratuito de iTunes Search API (sin clave API) con métricas HTTP, latencia y dato crudo.
  */
 class ItunesClient {
 
@@ -38,7 +39,7 @@ class ItunesClient {
 
     suspend fun lookupTrack(artist: String, title: String): ItunesTrackResult = withContext(Dispatchers.IO) {
         if (artist.isBlank() || title.isBlank()) {
-            return@withContext ItunesTrackResult(emptyList(), null, "iTunes: sin artista/título para buscar.")
+            return@withContext ItunesTrackResult(emptyList(), null, "iTunes: sin artista/título.")
         }
         rateMutex.withLock {
             val now = System.currentTimeMillis()
@@ -55,16 +56,24 @@ class ItunesClient {
             .addQueryParameter("limit", "5")
             .build()
 
-        val req = Request.Builder()
-            .url(url)
-            .header("Accept", "application/json")
-            .build()
-
-        val body = runCatching {
+        val req = Request.Builder().url(url).header("Accept", "application/json").build()
+        val t0 = System.currentTimeMillis()
+        var code: Int? = null
+        var timedOut = false
+        val body = try {
             client.newCall(req).execute().use { resp ->
+                code = resp.code
                 if (resp.code == 200) resp.body?.string() else null
             }
-        }.getOrNull() ?: return@withContext ItunesTrackResult(emptyList(), null, "iTunes: sin respuesta.")
+        } catch (e: Exception) {
+            timedOut = e is SocketTimeoutException
+            null
+        }
+        val stats = HttpStats(code, System.currentTimeMillis() - t0, 0, timedOut)
+
+        if (body == null) {
+            return@withContext ItunesTrackResult(emptyList(), null, "RED · iTunes (Artista+Título) · ${stats.format()} · sin respuesta", stats)
+        }
 
         val match = runCatching {
             val arr = json.parseToJsonElement(body).jsonObject["results"]?.jsonArray ?: return@runCatching null
@@ -73,18 +82,23 @@ class ItunesClient {
                 val t = item["trackName"]?.jsonPrimitive?.content ?: ""
                 DeezerClient.matchesStrictly(artist, a) && DeezerClient.matchesStrictly(title, t)
             }
-        }.getOrNull() ?: return@withContext ItunesTrackResult(emptyList(), null, "iTunes: sin coincidencia exacta.")
+        }.getOrNull() ?: return@withContext ItunesTrackResult(
+            emptyList(), null,
+            "RED · iTunes (Artista+Título) · ${stats.format()} · sin coincidencia exacta",
+            stats,
+        )
 
         val genre = match["primaryGenreName"]?.jsonPrimitive?.content?.trim()?.takeIf { it.isNotEmpty() }
         val year = DecadeRules.parseYear(match["releaseDate"]?.jsonPrimitive?.content)
-        val genres = listOfNotNull(genre)
-        val gText = genre ?: "sin género"
-        val yText = year?.toString() ?: "sin año"
-        ItunesTrackResult(genres, year, "iTunes: género $gText, año $yText.")
+        val rawStr = "${genre ?: "—"} · ${year ?: "—"}"
+        ItunesTrackResult(
+            listOfNotNull(genre), year,
+            "RED · iTunes (Artista+Título) · ${stats.format()} · raw=\"$rawStr\"",
+            stats,
+        )
     }
 
     companion object {
-        // iTunes permite ~20 consultas/minuto; se usa solo como respaldo cuando faltan MB y Deezer.
         private const val MIN_INTERVAL_MS = 1200L
     }
 }

@@ -75,10 +75,17 @@ import com.midj.app.data.TrackWithClass
 import com.midj.core.Taxonomy
 import com.midj.core.classify.Countries
 import com.midj.core.classify.Languages
+import com.midj.core.classify.Mood
 import com.midj.core.filter.ExclusionScope
 import com.midj.core.filter.ExclusionType
-import com.midj.core.filter.OriginFilter
 
+/**
+ * Pantalla principal «Mi DJ» (Fase 5 — 100 % sin conexión):
+ * Mapa conceptual de 3 niveles con filtros facetados en vivo y CERO chips muertos:
+ *  - Nivel 1 (siempre visible): Estado de ánimo + Género principal (solo chips con > 0 canciones).
+ *  - Nivel 2 (contextual): Subgéneros disponibles para los géneros marcados (oculto si no hay género).
+ *  - Nivel 3 (plegable en «Más filtros»): País, Idioma, Década y Origen.
+ */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun DjScreen(
@@ -91,32 +98,17 @@ fun DjScreen(
     val query by vm.djQuery.collectAsState()
     val chips by vm.djChips.collectAsState()
     val effective by vm.djEffectiveFilter.collectAsState()
+    val facets by vm.djFacets.collectAsState()
     val filtered by vm.djFilteredTracks.collectAsState()
     val exclusions by vm.exclusions.collectAsState()
     val savedLists by vm.savedLists.collectAsState()
     val playerState by vm.player.state.collectAsState()
     val currentId = playerState.queue.getOrNull(playerState.currentIndex)?.mediaId
 
-    var showMoreChips by rememberSaveable { mutableStateOf(false) }
+    var showLevel3 by rememberSaveable { mutableStateOf(false) }
     var showSaveDialog by remember { mutableStateOf(false) }
 
-    val quickGenres = remember {
-        listOf(
-            "metal", "rock", "cumbia", "salsa", "folklore_andino", "electronica",
-            "merengue", "bachata", "pop", "urbano_reggaeton", "balada", "bandas_sonoras_clasica",
-            "criolla", "bolero", "vallenato", "regional_mexicano",
-        ).mapNotNull { Taxonomy.genre(it) }
-    }
-    // Fila contextual: solo muestra subgéneros cuando hay 1 o más géneros principales seleccionados.
-    val activeGenreIds = effective.genres
-    val contextualSubgenres = remember(activeGenreIds) {
-        if (activeGenreIds.isEmpty()) emptyList()
-        else activeGenreIds.mapNotNull { Taxonomy.genre(it) }.flatMap { it.subgenres }.distinctBy { it.id }
-    }
-    val quickCountries = remember {
-        listOf("PE", "AR", "CO", "MX", "PR", "CU", "DO", "VE", "CL", "EC", "ES", "US", "GB", "RU", "BR", "DE", "SE")
-            .map { code -> code to (Countries.name(code) ?: code) }
-    }
+    val level3ActiveCount = chips.countries.size + chips.languages.size + chips.decades.size + chips.origins.size
 
     Column(Modifier.fillMaxSize()) {
         TopAppBar(
@@ -160,7 +152,7 @@ fun DjScreen(
                     OutlinedTextField(
                         value = query,
                         onValueChange = { vm.djQuery.value = it },
-                        placeholder = { Text("Ej.: rock de perú y argentina, cumbia sin grupo 5") },
+                        placeholder = { Text("Ej.: rock triste, música romántica sin bachata") },
                         trailingIcon = {
                             if (query.isNotEmpty()) {
                                 IconButton(onClick = { vm.djQuery.value = "" }) {
@@ -206,91 +198,153 @@ fun DjScreen(
                 }
             }
 
-            // Chips multiselección: OR dentro de cada fila, AND entre filas distintas.
+            // ---------- MAPA CONCEPTUAL DE 3 NIVELES (facetado, cero chips vacíos) ----------
             item {
-                Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        quickGenres.forEach { g ->
-                            FilterChip(
-                                selected = g.id in chips.genres,
-                                onClick = { vm.toggleGenreChip(g.id) },
-                                label = { Text(g.name) },
-                            )
-                        }
-                    }
-                    // Fila contextual de subgéneros: aparece automáticamente solo al marcar 1 o más géneros.
-                    if (contextualSubgenres.isNotEmpty()) {
-                        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            contextualSubgenres.forEach { s ->
+                Column(
+                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    // NIVEL 1a: Estado de ánimo (puerta de entrada)
+                    if (facets.moods.isNotEmpty()) {
+                        Text("Estado de ánimo", style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Row(
+                            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            facets.moods.forEach { item ->
                                 FilterChip(
-                                    selected = s.id in chips.subgenres,
-                                    onClick = { vm.toggleSubgenreChip(s.id) },
-                                    label = { Text(s.name) },
+                                    selected = item.value in chips.moods,
+                                    onClick = { vm.toggleMoodChip(item.value) },
+                                    label = { Text("${item.label} (${item.count})") },
                                 )
                             }
                         }
                     }
-                    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        quickCountries.forEach { (code, name) ->
-                            FilterChip(
-                                selected = code in chips.countries,
-                                onClick = { vm.toggleCountryChip(code) },
-                                label = { Text(name) },
-                            )
-                        }
-                    }
-                    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OriginFilter.entries.forEach { origin ->
-                            FilterChip(
-                                selected = origin in chips.origins,
-                                onClick = { vm.toggleOriginChip(origin) },
-                                label = { Text(origin.label) },
-                            )
-                        }
-                    }
 
-                    // Expandible: Idioma y Década
-                    Row(
-                        Modifier.fillMaxWidth().clickable { showMoreChips = !showMoreChips }.padding(vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            if (showMoreChips) "Ocultar idioma y década"
-                            else "Más filtros (idioma y década)",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.secondary,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Icon(if (showMoreChips) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore, null,
-                            tint = MaterialTheme.colorScheme.secondary)
-                    }
-
-                    if (showMoreChips) {
-                        Text("Idioma", style = MaterialTheme.typography.bodyMedium,
+                    // NIVEL 1b: Géneros principales (puerta de entrada)
+                    if (facets.genres.isNotEmpty()) {
+                        Text("Género", style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Languages.all.take(6).forEach { l ->
+                        Row(
+                            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            facets.genres.forEach { item ->
                                 FilterChip(
-                                    selected = l.code in chips.languages,
-                                    onClick = { vm.toggleLanguageChip(l.code) },
-                                    label = { Text(l.name) },
+                                    selected = item.value in chips.genres,
+                                    onClick = { vm.toggleGenreChip(item.value) },
+                                    label = { Text("${item.label} (${item.count})") },
                                 )
                             }
                         }
-                        Text("Década", style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            listOf(1960, 1970, 1980, 1990, 2000, 2010, 2020).forEach { dec ->
+                    }
+
+                    // NIVEL 2: Subgéneros contextuales (solo visible si hay 1 o más géneros seleccionados)
+                    if (facets.subgenres.isNotEmpty()) {
+                        Text("Subgénero", style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.primary)
+                        Row(
+                            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            facets.subgenres.forEach { item ->
                                 FilterChip(
-                                    selected = dec in chips.decades,
-                                    onClick = { vm.toggleDecadeChip(dec) },
-                                    label = { Text("${dec}s") },
+                                    selected = item.value in chips.subgenres,
+                                    onClick = { vm.toggleSubgenreChip(item.value) },
+                                    label = { Text("${item.label} (${item.count})") },
                                 )
+                            }
+                        }
+                    }
+
+                    // NIVEL 3: Refinamiento fino plegable (País, Idioma, Década, Origen)
+                    val hasAnyLevel3 = facets.countries.isNotEmpty() || facets.languages.isNotEmpty() ||
+                        facets.decades.isNotEmpty() || facets.origins.isNotEmpty()
+                    if (hasAnyLevel3) {
+                        Row(
+                            Modifier.fillMaxWidth().clickable { showLevel3 = !showLevel3 }.padding(vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            val badgeSuffix = if (level3ActiveCount > 0) " · $level3ActiveCount activos" else ""
+                            Text(
+                                if (showLevel3) "Ocultar más filtros$badgeSuffix"
+                                else "Más filtros (País, Idioma, Década, Origen)$badgeSuffix",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.secondary,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Icon(
+                                if (showLevel3) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                                null,
+                                tint = MaterialTheme.colorScheme.secondary,
+                            )
+                        }
+
+                        if (showLevel3) {
+                            if (facets.countries.isNotEmpty()) {
+                                Text("País", style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Row(
+                                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    facets.countries.forEach { item ->
+                                        FilterChip(
+                                            selected = item.value in chips.countries,
+                                            onClick = { vm.toggleCountryChip(item.value) },
+                                            label = { Text("${item.label} (${item.count})") },
+                                        )
+                                    }
+                                }
+                            }
+                            if (facets.languages.isNotEmpty()) {
+                                Text("Idioma", style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Row(
+                                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    facets.languages.forEach { item ->
+                                        FilterChip(
+                                            selected = item.value in chips.languages,
+                                            onClick = { vm.toggleLanguageChip(item.value) },
+                                            label = { Text("${item.label} (${item.count})") },
+                                        )
+                                    }
+                                }
+                            }
+                            if (facets.decades.isNotEmpty()) {
+                                Text("Década", style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Row(
+                                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    facets.decades.forEach { item ->
+                                        FilterChip(
+                                            selected = item.value in chips.decades,
+                                            onClick = { vm.toggleDecadeChip(item.value) },
+                                            label = { Text("${item.label} (${item.count})") },
+                                        )
+                                    }
+                                }
+                            }
+                            if (facets.origins.isNotEmpty()) {
+                                Text("Origen", style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Row(
+                                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    facets.origins.forEach { item ->
+                                        FilterChip(
+                                            selected = item.value in chips.origins,
+                                            onClick = { vm.toggleOriginChip(item.value) },
+                                            label = { Text("${item.label} (${item.count})") },
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -301,6 +355,7 @@ fun DjScreen(
             if (query.isNotBlank() || effective.excludeArtists.isNotEmpty() || effective.excludeGenres.isNotEmpty()) {
                 item {
                     val summaryParts = buildList {
+                        effective.moods.forEach { add("Ánimo: ${Mood.fromId(it)?.label ?: it}") }
                         effective.genres.forEach { add("Género: ${Taxonomy.genre(it)?.name ?: it}") }
                         effective.subgenres.forEach { add("Subgénero: ${Taxonomy.subgenreName(it) ?: it}") }
                         effective.countries.forEach { add("País: ${Countries.name(it) ?: it}") }
@@ -357,12 +412,14 @@ fun DjScreen(
                 }
 
                 itemsIndexed(filtered, key = { _, twc -> twc.track.id }) { idx, twc ->
-                    val meta = remember(twc.genresJson, twc.subgenresJson, twc.clsCountry, twc.clsDecade) {
+                    val meta = remember(twc.genresJson, twc.subgenresJson, twc.moodsJson, twc.clsCountry, twc.clsDecade) {
                         val gs = SourcedJson.decode(twc.genresJson).map { Taxonomy.genre(it.value)?.name ?: it.value }
                         val ss = SourcedJson.decode(twc.subgenresJson).map { Taxonomy.subgenreName(it.value) ?: it.value }
+                        val ms = SourcedJson.decode(twc.moodsJson).mapNotNull { Mood.fromId(it.value)?.label }
                         buildList {
                             if (ss.isNotEmpty()) add(ss.joinToString(", "))
                             else if (gs.isNotEmpty()) add(gs.joinToString(", "))
+                            if (ms.isNotEmpty()) add(ms.first())
                             twc.clsCountry?.let { add(Countries.name(it) ?: it) }
                             twc.clsDecade?.let { add("${it}s") }
                         }.joinToString(" · ").ifEmpty { null }
@@ -542,7 +599,7 @@ fun ExclusionsScreen(vm: MainViewModel, onBack: () -> Unit) {
     }
 }
 
-/** Visor ligero de los últimos 200 eventos de la última corrida de análisis, con «Copiar registro». */
+/** Visor de diagnóstico completo de la última corrida con botón «Copiar log». */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun RunLogScreen(vm: MainViewModel, onBack: () -> Unit) {
@@ -553,7 +610,7 @@ fun RunLogScreen(vm: MainViewModel, onBack: () -> Unit) {
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("Registro de análisis") },
+                title = { Text("Registro de la última corrida") },
                 navigationIcon = {
                     IconButton(onClick = onBack, modifier = Modifier.size(56.dp)) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, "Volver")
@@ -575,7 +632,7 @@ fun RunLogScreen(vm: MainViewModel, onBack: () -> Unit) {
         ) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 BigButton(
-                    if (copied) "Copiado" else "Copiar registro (${lines.size})",
+                    if (copied) "Log copiado (${lines.size} líneas)" else "Copiar log (${lines.size} líneas)",
                     Icons.Filled.ContentCopy,
                     onClick = {
                         val cm = context.getSystemService(ClipboardManager::class.java)
@@ -603,7 +660,14 @@ fun RunLogScreen(vm: MainViewModel, onBack: () -> Unit) {
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         lines.forEach { line ->
-                            Text(line, style = MaterialTheme.typography.bodyMedium, fontFamily = FontFamily.Monospace)
+                            val isHeader = line.contains("===")
+                            Text(
+                                line,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontFamily = FontFamily.Monospace,
+                                color = if (isHeader) MaterialTheme.colorScheme.primary
+                                else MaterialTheme.colorScheme.onSurface,
+                            )
                         }
                         Spacer(Modifier.height(12.dp))
                     }

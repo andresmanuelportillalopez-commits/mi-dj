@@ -161,6 +161,22 @@ object RuleClassifier {
             }
         }
 
+        val externalTags = buildList {
+            addAll(mbTrack?.recordingGenres.orEmpty())
+            addAll(externalTrack?.deezerGenres.orEmpty())
+            addAll(externalTrack?.itunesGenres.orEmpty())
+            addAll(artistClass?.mbGenres.orEmpty())
+            addAll(artistClass?.wdGenres.orEmpty())
+        }
+        val moods = MoodClassifier.classify(
+            manualMoods = manualTrack?.moods.orEmpty(),
+            genres = genres.keys,
+            subgenres = subgenres.keys,
+            fileTagGenres = input.tagGenres,
+            externalGenreTags = externalTags,
+            language = language?.value,
+        )
+
         return TrackClassification(
             trackId = input.trackId,
             mainArtistId = input.mainArtistId,
@@ -171,6 +187,7 @@ object RuleClassifier {
             decade = decade,
             reviewReasons = reasons,
             genreHints = hints.toList(),
+            moods = moods,
         )
     }
 

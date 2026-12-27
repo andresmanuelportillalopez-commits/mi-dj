@@ -1,9 +1,10 @@
 package com.midj.core.classify
 
-/** Origen de cada dato guardado (regla 7 + cascada gratuita Fase 4). */
+/** Origen de cada dato guardado (regla 7 + cascada gratuita Fase 4 + reglas Moods Fase 5). */
 enum class DataSource(val label: String) {
     MANUAL("Manual"),
     TAG("Etiqueta"),
+    RULES("Reglas"),
     MUSICBRAINZ("MusicBrainz"),
     DEEZER("Deezer"),
     ITUNES("iTunes"),
@@ -53,6 +54,7 @@ data class ManualTrackOverride(
     val subgenres: List<String> = emptyList(),
     val language: String? = null,
     val decade: Int? = null,
+    val moods: List<String> = emptyList(),
 ) {
     val hasGenreOverride: Boolean get() = genres.isNotEmpty() || subgenres.isNotEmpty()
 }
@@ -109,6 +111,8 @@ data class TrackClassification(
     val reviewReasons: Set<ReviewReason>,
     /** Candidatos de género detectados (p. ej. varios géneros del artista o en conflicto) para orientar a la IA. */
     val genreHints: List<String> = emptyList(),
+    /** Estados de ánimo (Fase 5, 100 % gratis con origen Manual/Etiqueta/Reglas). */
+    val moods: List<SourcedValue<String>> = emptyList(),
 ) {
     val needsReview: Boolean get() = reviewReasons.isNotEmpty()
 

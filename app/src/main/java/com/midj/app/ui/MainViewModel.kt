@@ -25,12 +25,15 @@ import com.midj.app.scan.ScanWorker
 import com.midj.core.Taxonomy
 import com.midj.core.TextNorm
 import com.midj.core.classify.DataSource
+import com.midj.core.classify.MoodClassifier
 import com.midj.core.filter.CommandParser
 import com.midj.core.filter.DjFilter
 import com.midj.core.filter.DjFilterCodec
 import com.midj.core.filter.ExclusionRule
 import com.midj.core.filter.ExclusionScope
 import com.midj.core.filter.ExclusionType
+import com.midj.core.filter.FacetEngine
+import com.midj.core.filter.FacetState
 import com.midj.core.filter.FilterEngine
 import com.midj.core.filter.FilterableTrack
 import com.midj.core.filter.OriginFilter
@@ -155,14 +158,32 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
 
-    val djFilteredTracks: StateFlow<List<TrackWithClass>> = combine(
+    private val projectedTracks: StateFlow<List<FilterableTrack>> = combine(
         allTracksWithClass,
         artistLinksByTrack,
+    ) { all, linksMap ->
+        all.map { twc -> toFilterable(twc, linksMap[twc.track.id].orEmpty()) }
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val djFacets: StateFlow<FacetState> = combine(
+        projectedTracks,
         djEffectiveFilter,
         exclusions,
-    ) { all, linksMap, filter, excl ->
+    ) { project, filter, excl ->
+        FacetEngine.compute(project, filter, excl, todayIso())
+    }.stateIn(
+        viewModelScope,
+        SharingStarted.Eagerly,
+        FacetState(emptyList(), emptyList(), emptyList(), emptyList(), emptyList(), emptyList(), emptyList()),
+    )
+
+    val djFilteredTracks: StateFlow<List<TrackWithClass>> = combine(
+        allTracksWithClass,
+        projectedTracks,
+        djEffectiveFilter,
+        exclusions,
+    ) { all, project, filter, excl ->
         val byId = all.associateBy { it.track.id }
-        val project = all.map { twc -> toFilterable(twc, linksMap[twc.track.id].orEmpty()) }
         val matched = FilterEngine.filter(project, filter, excl, todayIso())
         matched.mapNotNull { byId[it.trackId] }
     }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
@@ -177,9 +198,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val g = SourcedJson.decode(twc.genresJson)
         val s = SourcedJson.decode(twc.subgenresJson)
         val (migG, migS) = Taxonomy.migrateLegacy(g.map { it.value }, s.map { it.value })
+        val storedMoods = SourcedJson.decode(twc.moodsJson)
+        // Si la fila acaba de migrar de Room 4→5 y aún no tiene moodsJson, los calculamos en memoria al vuelo.
+        val moods = if (storedMoods.isNotEmpty()) storedMoods else MoodClassifier.classify(
+            manualMoods = emptyList(),
+            genres = migG,
+            subgenres = migS,
+            fileTagGenres = twc.track.tagGenres.split('\u001F').filter { it.isNotBlank() },
+            language = twc.clsLanguage,
+        )
         val srcs = LinkedHashSet<DataSource>()
         g.forEach { srcs += it.source }
         s.forEach { srcs += it.source }
+        moods.forEach { srcs += it.source }
         twc.clsCountrySource?.let { runCatching { srcs += DataSource.valueOf(it) } }
         twc.clsLanguageSource?.let { runCatching { srcs += DataSource.valueOf(it) } }
         twc.clsDecadeSource?.let { runCatching { srcs += DataSource.valueOf(it) } }
@@ -192,6 +223,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             allArtistsNormalized = allArtists,
             genres = migG.toSet(),
             subgenres = migS.toSet(),
+            moods = moods.map { it.value }.toSet(),
             country = twc.clsCountry,
             language = twc.clsLanguage,
             decade = twc.clsDecade,
@@ -288,7 +320,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** Propaga país y género base a todas las canciones del artista principal (100 % sin conexión). */
+    /** Propaga país, género base y estado de ánimo (si se marcó) a todas las canciones del artista principal. */
     fun applyTrackManualWithArtistPropagation(
         trackId: Long,
         artistId: Long?,
@@ -298,11 +330,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         language: String?,
         decade: Int?,
         artistCountry: String?,
+        moods: List<String>? = null,
     ) {
         viewModelScope.launch {
             val count = withContext(Dispatchers.IO) {
                 midj.classifier.saveTrackManualWithArtistPropagation(
-                    trackId, artistId, genres, subgenres, language, decade, artistCountry
+                    trackId, artistId, genres, subgenres, language, decade, artistCountry, moods
                 )
             }
             _events.tryEmit(UndoMessage("Corrección manual aplicada a $count canciones de $artistName."))
@@ -310,9 +343,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     // ---------- Chips de Mi DJ ----------
+    fun toggleMoodChip(id: String) = updateChips { f ->
+        f.copy(moods = if (id in f.moods) f.moods - id else f.moods + id)
+    }
+
     fun toggleGenreChip(id: String) = updateChips { f ->
         val nextGenres = if (id in f.genres) f.genres - id else f.genres + id
-        // Mantiene solo los subgéneros cuyos géneros padre sigan seleccionados.
         val nextSubs = if (nextGenres.isEmpty()) emptySet()
         else f.subgenres.filter { sub -> Taxonomy.parentOf(sub) in nextGenres }.toSet()
         f.copy(genres = nextGenres, subgenres = nextSubs)
@@ -447,9 +483,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         language: String?,
         decade: Int?,
         artistCountry: String?,
+        moods: List<String>? = null,
     ) {
         viewModelScope.launch(Dispatchers.IO) {
-            midj.classifier.saveBatchTrackCorrection(trackIds, genres, subgenres, language, decade, artistCountry)
+            midj.classifier.saveBatchTrackCorrection(trackIds, genres, subgenres, language, decade, artistCountry, moods)
         }
     }
 

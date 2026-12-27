@@ -16,7 +16,9 @@ import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
+import com.midj.app.BuildConfig
 import com.midj.app.MiDjApp
+import com.midj.app.data.AppDatabase
 import com.midj.app.data.ArtistClassificationEntity
 import com.midj.app.data.ExternalTrackCacheEntity
 import com.midj.app.data.MbTrackCacheEntity
@@ -27,16 +29,22 @@ import com.midj.core.classify.ExternalTrackInfo
 import com.midj.core.classify.ManualArtistOverride
 import com.midj.core.classify.MbArtistInfo
 import com.midj.core.classify.MbTrackInfo
+import com.midj.core.classify.ReviewReason
 import com.midj.core.classify.RuleClassifier
+import com.midj.core.classify.TrackClassification
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 /**
- * Worker reanudable de clasificación con cascada gratuita (Fase 4):
- *  1.º MusicBrainz (ISRC `inc=artist-credits` + artista por MBID/nombre, cacheado).
- *  2.º Deezer API (solo canciones que siguen sin género o década, cacheado).
- *  3.º iTunes Search API (respaldo solo si siguen sin género o década, cacheado).
- *  4.º Wikidata API (1 sola vez por artista que siga sin país o género, cacheado).
- *  5.º Reglas locales + Gemini opcional (desactivado por defecto; solo difíciles si está activo).
+ * Worker reanudable de clasificación con cascada gratuita y diagnóstico estructurado en 5 etapas (Fase 5):
+ *  - Etapa 1/5: Reglas locales + Moods
+ *  - Etapa 2/5: MusicBrainz (ISRC inc=artist-credits + Artista)
+ *  - Etapa 3/5: Deezer
+ *  - Etapa 4/5: iTunes
+ *  - Etapa 5/5: Wikidata (por artista)
+ *  + Gemini opcional (desactivado por defecto) + Resumen final completo por fuente y por motivo de revisión.
  */
 class ClassifyWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, params) {
 
@@ -46,11 +54,13 @@ class ClassifyWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(c
         val repo = app.classifier
         val runLog = app.runLog
         val useNetwork = inputData.getBoolean(KEY_USE_NETWORK, true) && isOnline()
+        val totalCounter = StageCounter()
+        val dateFmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
 
         runCatching { setForeground(foregroundInfo("Preparando clasificación…", 0, 0)) }
         runLog.startNewRun(
-            if (useNetwork) "Cascada gratuita (MusicBrainz → Deezer → iTunes → Wikidata)"
-            else "Clasificación solo reglas (sin internet)"
+            if (useNetwork) "Corrida de clasificación (cascada gratuita)"
+            else "Corrida solo reglas locales + Moods (sin internet)"
         )
 
         return try {
@@ -59,10 +69,9 @@ class ClassifyWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(c
 
             val tracks = dao.allTracks()
             if (tracks.isEmpty()) {
-                runLog.append("Sin canciones en la biblioteca.")
+                runLog.append("Biblioteca vacía (0 canciones).")
                 return Result.success(workDataOf(KEY_MESSAGE to "No hay canciones en la biblioteca todavía."))
             }
-            runLog.append("Biblioteca: ${tracks.size} canciones.")
 
             val linksByTrack = dao.allArtistLinks().groupBy { it.trackId }
             val manualTracks = dao.allTrackManuals().associate { it.trackId to repo.parseManualTrack(it)!! }
@@ -72,13 +81,25 @@ class ClassifyWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(c
             val existingExtTracks = dao.allExternalTrackCaches().associateByTo(LinkedHashMap()) { it.trackId }
             val prevTrackLogs = dao.allTrackClasses().associate { it.trackId to it.analysisLog }
 
+            val aiSettings = app.settings.aiNow()
+            val uniqueArtists = linksByTrack.values.mapNotNull { it.firstOrNull() }.distinctBy { it.artistId }
+
+            // Encabezado inicial de diagnóstico
+            runLog.appendRaw("Fecha/hora: ${dateFmt.format(Date())} · App v${BuildConfig.VERSION_NAME} · Room v${AppDatabase.SCHEMA_VERSION}")
+            runLog.appendRaw(
+                "Biblioteca: ${tracks.size} canciones · ${uniqueArtists.size} artistas principales · " +
+                    "Caché previa: MB-ISRC=${existingMbTracks.size}, Ext=${existingExtTracks.size}, " +
+                    "MB-Art=${existingArtists.values.count { it.mbQueriedAt > 0 }}, WD-Art=${existingArtists.values.count { it.wdQueriedAt > 0 }}"
+            )
+            runLog.appendRaw(
+                "Modo: ${if (useNetwork) "RED + CACHÉ" else "SIN INTERNET (solo reglas)"} · " +
+                    "Gemini IA: ${if (aiSettings.enabled && aiSettings.hasApiKey) "ACTIVA (${aiSettings.model})" else "DESACTIVADA"}"
+            )
+
             val trackTraces = HashMap<Long, MutableList<String>>()
             val artistTraces = HashMap<Long, MutableList<String>>()
             fun addTrackTrace(id: Long, line: String) { trackTraces.getOrPut(id) { mutableListOf() }.add(line) }
             fun addArtistTrace(id: Long, line: String) { artistTraces.getOrPut(id) { mutableListOf() }.add(line) }
-
-            val aiSettings = app.settings.aiNow()
-            val discoveredMbids = HashMap<Long, String>()
 
             val inputs = tracks.map { t ->
                 val links = linksByTrack[t.id].orEmpty()
@@ -87,7 +108,7 @@ class ClassifyWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(c
             }
             val inputById = inputs.associateBy { it.trackId }
 
-            fun currentPreview(trackId: Long) = RuleClassifier.classifyTrack(
+            fun currentPreview(trackId: Long): TrackClassification = RuleClassifier.classifyTrack(
                 input = inputById[trackId]!!,
                 manualTrack = manualTracks[trackId],
                 artistClass = inputById[trackId]!!.mainArtistId?.let { aid ->
@@ -97,17 +118,43 @@ class ClassifyWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(c
                 externalTrack = repo.parseExternalTrack(existingExtTracks[trackId]),
             )
 
+            // ---------- Etapa 1/5: Reglas locales + Moods ----------
+            val st1 = StageCounter()
+            runLog.appendRaw("")
+            runLog.append("=== Etapa 1/5: Reglas locales + Moods ===")
+            report("Etapa 1/5: Reglas + Moods", 0, tracks.size)
+            var resolvedByRules = 0
+            var moodsResolved = 0
+            tracks.forEach { t ->
+                val p = currentPreview(t.id)
+                if (!p.isDifficult) resolvedByRules++
+                if (p.moods.isNotEmpty()) moodsResolved++
+            }
+            st1.cacheHits = resolvedByRules
+            runLog.append("Resueltas sin red (manual/etiquetas/caché): $resolvedByRules/${tracks.size} · Con estado de ánimo: $moodsResolved/${tracks.size} · Pendientes de red: ${tracks.size - resolvedByRules}")
+            runLog.append(st1.summaryLine("Etapa 1/5"))
+            totalCounter.mergeFrom(st1)
+
+            val discoveredMbids = HashMap<Long, String>()
+
             if (useNetwork) {
-                // ---------- 1.º MusicBrainz ----------
+                // ---------- Etapa 2/5: MusicBrainz (ISRC + Artista) ----------
+                val st2 = StageCounter()
+                runLog.appendRaw("")
+                runLog.append("=== Etapa 2/5: MusicBrainz (ISRC + Artista) ===")
                 val mb = MusicBrainzClient(aiSettings.mbContact)
-                val isrcTargets = tracks.filter { !it.isrc.isNullOrBlank() && it.id !in existingMbTracks }
-                if (isrcTargets.isNotEmpty()) runLog.append("1.º MusicBrainz: consultando ${isrcTargets.size} ISRC…")
+                val isrcWithTag = tracks.filter { !it.isrc.isNullOrBlank() }
+                val isrcTargets = isrcWithTag.filter { it.id !in existingMbTracks }
+                st2.cacheHits += (isrcWithTag.size - isrcTargets.size)
+                runLog.append("ISRC por consultar: ${isrcTargets.size} (en caché: ${isrcWithTag.size - isrcTargets.size})")
+
                 isrcTargets.forEachIndexed { i, t ->
-                    if (isStopped) return paused(runLog)
-                    report("1/4 MusicBrainz (ISRC)", i + 1, isrcTargets.size)
+                    if (isStopped) return paused(runLog, totalCounter)
+                    report("Etapa 2/5: MusicBrainz ISRC", i + 1, isrcTargets.size)
                     val outcome = mb.lookupIsrc(t.isrc!!)
+                    st2.record(outcome.stats)
                     addTrackTrace(t.id, outcome.trace)
-                    runLog.append("[${t.title}] ${outcome.trace}")
+                    runLog.append("[${i + 1}/${isrcTargets.size}] ${t.title} · ${outcome.trace}")
                     val info = outcome.data
                     val entity = MbTrackCacheEntity(
                         trackId = t.id,
@@ -128,17 +175,19 @@ class ClassifyWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(c
                     discoveredMbids.putIfAbsent(mainAid, cachedMbid)
                 }
 
-                val uniqueArtists = linksByTrack.values.mapNotNull { it.firstOrNull() }.distinctBy { it.artistId }
                 val mbArtistTargets = uniqueArtists.filter { (existingArtists[it.artistId]?.mbQueriedAt ?: 0L) == 0L }
-                if (mbArtistTargets.isNotEmpty()) runLog.append("1.º MusicBrainz: consultando ${mbArtistTargets.size} artistas…")
+                st2.cacheHits += (uniqueArtists.size - mbArtistTargets.size)
+                runLog.append("Artistas MB por consultar: ${mbArtistTargets.size} (en caché: ${uniqueArtists.size - mbArtistTargets.size})")
+
                 mbArtistTargets.forEachIndexed { i, link ->
-                    if (isStopped) return paused(runLog)
-                    report("1/4 MusicBrainz (artistas)", i + 1, mbArtistTargets.size)
+                    if (isStopped) return paused(runLog, totalCounter)
+                    report("Etapa 2/5: MusicBrainz Artistas", i + 1, mbArtistTargets.size)
                     val mbid = discoveredMbids[link.artistId]
                     val outcome = if (mbid != null) mb.lookupArtistByMbid(mbid, link.artistName)
                     else mb.searchArtistByName(link.artistName)
+                    st2.record(outcome.stats)
                     addArtistTrace(link.artistId, outcome.trace)
-                    runLog.append(outcome.trace)
+                    runLog.append("[${i + 1}/${mbArtistTargets.size}] ${outcome.trace}")
                     val info = outcome.data
                     val prev = existingArtists[link.artistId]
                     val saved = ArtistClassificationEntity(
@@ -157,24 +206,29 @@ class ClassifyWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(c
                     dao.upsertArtistClassification(saved)
                     existingArtists[link.artistId] = saved
                 }
+                runLog.append(st2.summaryLine("Etapa 2/5: MusicBrainz"))
+                totalCounter.mergeFrom(st2)
 
-                // ---------- 2.º Deezer (solo pistas que siguen sin género o década y aún no consultadas) ----------
-                val dzTargets = tracks.filter { t ->
-                    val cached = existingExtTracks[t.id]
-                    if (cached != null && cached.deezerQueriedAt > 0L) return@filter false
+                // ---------- Etapa 3/5: Deezer ----------
+                val st3 = StageCounter()
+                runLog.appendRaw("")
+                runLog.append("=== Etapa 3/5: Deezer ===")
+                val dzCandidates = tracks.filter { t ->
                     val p = currentPreview(t.id)
                     p.genres.isEmpty() || p.decade == null
                 }
+                val dzTargets = dzCandidates.filter { t -> (existingExtTracks[t.id]?.deezerQueriedAt ?: 0L) == 0L }
+                st3.cacheHits += (dzCandidates.size - dzTargets.size)
+                runLog.append("Canciones para Deezer: ${dzTargets.size} (en caché: ${dzCandidates.size - dzTargets.size})")
+
                 if (dzTargets.isNotEmpty()) {
-                    runLog.append("2.º Deezer: consultando ${dzTargets.size} canciones pendientes…")
                     val deezer = DeezerClient()
                     dzTargets.forEachIndexed { i, t ->
-                        if (isStopped) return paused(runLog)
-                        report("2/4 Deezer", i + 1, dzTargets.size)
+                        if (isStopped) return paused(runLog, totalCounter)
+                        report("Etapa 3/5: Deezer", i + 1, dzTargets.size)
                         val artistName = linksByTrack[t.id]?.firstOrNull()?.artistName ?: t.artistDisplay
                         val res = deezer.lookupTrack(t.isrc, artistName, t.title)
-                        addTrackTrace(t.id, res.trace)
-                        runLog.append("[${t.title}] ${res.trace}")
+                        st3.record(res.stats)
                         val prev = existingExtTracks[t.id]
                         val ent = ExternalTrackCacheEntity(
                             trackId = t.id,
@@ -187,26 +241,35 @@ class ClassifyWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(c
                         )
                         dao.upsertExternalTrackCache(ent)
                         existingExtTracks[t.id] = ent
+                        val after = currentPreview(t.id)
+                        val line = "${res.trace} → ${repo.summarizeResult(after)}"
+                        addTrackTrace(t.id, line)
+                        runLog.append("[${i + 1}/${dzTargets.size}] ${t.title} · $line")
                     }
                 }
+                runLog.append(st3.summaryLine("Etapa 3/5: Deezer"))
+                totalCounter.mergeFrom(st3)
 
-                // ---------- 3.º iTunes (respaldo solo si siguen sin género o década tras MB + Deezer) ----------
-                val itTargets = tracks.filter { t ->
-                    val cached = existingExtTracks[t.id]
-                    if (cached != null && cached.itunesQueriedAt > 0L) return@filter false
+                // ---------- Etapa 4/5: iTunes ----------
+                val st4 = StageCounter()
+                runLog.appendRaw("")
+                runLog.append("=== Etapa 4/5: iTunes ===")
+                val itCandidates = tracks.filter { t ->
                     val p = currentPreview(t.id)
                     p.genres.isEmpty() || p.decade == null
                 }
+                val itTargets = itCandidates.filter { t -> (existingExtTracks[t.id]?.itunesQueriedAt ?: 0L) == 0L }
+                st4.cacheHits += (itCandidates.size - itTargets.size)
+                runLog.append("Canciones de respaldo para iTunes: ${itTargets.size} (en caché: ${itCandidates.size - itTargets.size})")
+
                 if (itTargets.isNotEmpty()) {
-                    runLog.append("3.º iTunes: consultando ${itTargets.size} canciones de respaldo…")
                     val itunes = ItunesClient()
                     itTargets.forEachIndexed { i, t ->
-                        if (isStopped) return paused(runLog)
-                        report("3/4 iTunes", i + 1, itTargets.size)
+                        if (isStopped) return paused(runLog, totalCounter)
+                        report("Etapa 4/5: iTunes", i + 1, itTargets.size)
                         val artistName = linksByTrack[t.id]?.firstOrNull()?.artistName ?: t.artistDisplay
                         val res = itunes.lookupTrack(artistName, t.title)
-                        addTrackTrace(t.id, res.trace)
-                        runLog.append("[${t.title}] ${res.trace}")
+                        st4.record(res.stats)
                         val prev = existingExtTracks[t.id]
                         val ent = ExternalTrackCacheEntity(
                             trackId = t.id,
@@ -219,13 +282,21 @@ class ClassifyWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(c
                         )
                         dao.upsertExternalTrackCache(ent)
                         existingExtTracks[t.id] = ent
+                        val after = currentPreview(t.id)
+                        val line = "${res.trace} → ${repo.summarizeResult(after)}"
+                        addTrackTrace(t.id, line)
+                        runLog.append("[${i + 1}/${itTargets.size}] ${t.title} · $line")
                     }
                 }
+                runLog.append(st4.summaryLine("Etapa 4/5: iTunes"))
+                totalCounter.mergeFrom(st4)
 
-                // ---------- 4.º Wikidata (1 sola vez por artista que siga sin país o sin género) ----------
-                val artistsNeedingWd = uniqueArtists.filter { link ->
+                // ---------- Etapa 5/5: Wikidata (1 vez por artista) ----------
+                val st5 = StageCounter()
+                runLog.appendRaw("")
+                runLog.append("=== Etapa 5/5: Wikidata (por artista) ===")
+                val wdCandidates = uniqueArtists.filter { link ->
                     val prev = existingArtists[link.artistId]
-                    if (prev != null && prev.wdQueriedAt > 0L) return@filter false
                     val ac = RuleClassifier.classifyArtist(link.artistId, manualArtists[link.artistId], repo.parseMbArtist(prev))
                     val missingCountry = ac.country == null
                     val anyMissingGenre = tracks.any { t ->
@@ -233,15 +304,19 @@ class ClassifyWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(c
                     }
                     missingCountry || anyMissingGenre
                 }
-                if (artistsNeedingWd.isNotEmpty()) {
-                    runLog.append("4.º Wikidata: consultando ${artistsNeedingWd.size} artistas (1 vez c/u)…")
+                val wdTargets = wdCandidates.filter { link -> (existingArtists[link.artistId]?.wdQueriedAt ?: 0L) == 0L }
+                st5.cacheHits += (wdCandidates.size - wdTargets.size)
+                runLog.append("Artistas para Wikidata: ${wdTargets.size} (en caché: ${wdCandidates.size - wdTargets.size})")
+
+                if (wdTargets.isNotEmpty()) {
                     val wdClient = WikidataClient(aiSettings.mbContact)
-                    artistsNeedingWd.forEachIndexed { i, link ->
-                        if (isStopped) return paused(runLog)
-                        report("4/4 Wikidata (artistas)", i + 1, artistsNeedingWd.size)
+                    wdTargets.forEachIndexed { i, link ->
+                        if (isStopped) return paused(runLog, totalCounter)
+                        report("Etapa 5/5: Wikidata", i + 1, wdTargets.size)
                         val wd = wdClient.lookupArtist(link.artistName)
+                        st5.record(wd.stats)
                         addArtistTrace(link.artistId, wd.trace)
-                        runLog.append(wd.trace)
+                        runLog.append("[${i + 1}/${wdTargets.size}] ${wd.trace}")
                         val prev = existingArtists[link.artistId]
                         val keepMbCountry = prev?.country != null && prev.countrySource == DataSource.MUSICBRAINZ.name
                         val saved = ArtistClassificationEntity(
@@ -262,9 +337,11 @@ class ClassifyWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(c
                         existingArtists[link.artistId] = saved
                     }
                 }
+                runLog.append(st5.summaryLine("Etapa 5/5: Wikidata"))
+                totalCounter.mergeFrom(st5)
             }
 
-            // ---------- 5.º Reglas finales + Gemini opcional (desactivado por defecto) ----------
+            // ---------- Consolidación final + Gemini opcional ----------
             val mbTracksMap: Map<Long, MbTrackInfo> = existingMbTracks.mapValues { repo.parseMbTrack(it.value)!! }
             val extTracksMap: Map<Long, ExternalTrackInfo> = existingExtTracks.mapValues { repo.parseExternalTrack(it.value)!! }
             val mbArtistsMap: Map<Long, MbArtistInfo> = existingArtists.mapValues { repo.parseMbArtist(it.value)!! }
@@ -277,11 +354,8 @@ class ClassifyWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(c
                 isOnline = useNetwork,
                 batchSize = 20,
             )
-            runLog.append(
-                if (config.canCallAi) "IA activa (${aiSettings.model}): se enviarán solo las difíciles restantes."
-                else "IA desactivada o sin clave: todo resuelto con cascada gratuita y reglas."
-            )
 
+            val finalResults = LinkedHashMap<Long, TrackClassification>()
             val summary = ClassificationOrchestrator(aiClient).run(
                 tracks = inputs,
                 manualTracks = manualTracks,
@@ -298,14 +372,15 @@ class ClassifyWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(c
                 },
                 onSaveTracks = { list ->
                     val entities = list.map { c ->
+                        finalResults[c.trackId] = c
                         val lines = buildList {
                             trackTraces[c.trackId]?.forEach { add(it) }
                             c.mainArtistId?.let { artistTraces[it] }?.forEach { add(it) }
                             add(repo.summarizeResult(c))
                         }
-                        val logText = if (lines.size > 1) lines.takeLast(5).joinToString("\n")
+                        val logText = if (lines.size > 1) lines.takeLast(6).joinToString("\n")
                         else prevTrackLogs[c.trackId]?.takeIf { it.isNotBlank() }?.let {
-                            val old = it.lines().filterNot { l -> l.startsWith("Resultado:") }.takeLast(3)
+                            val old = it.lines().filterNot { l -> l.startsWith("Mapeo:") || l.startsWith("Resultado:") }.takeLast(4)
                             (old + lines.first()).joinToString("\n")
                         } ?: lines.first()
                         repo.toEntity(c, analysisLog = logText)
@@ -318,21 +393,53 @@ class ClassifyWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(c
                 },
             )
 
+            // ---------- Resumen final detallado ----------
+            val sourceCounts = LinkedHashMap<DataSource, Int>().apply { DataSource.entries.forEach { put(it, 0) } }
+            val reasonCounts = LinkedHashMap<ReviewReason, Int>()
+            var withMoodCount = 0
+            for (c in finalResults.values) {
+                val trackSources = LinkedHashSet<DataSource>()
+                c.genres.forEach { trackSources += it.source }
+                c.subgenres.forEach { trackSources += it.source }
+                c.moods.forEach { trackSources += it.source }
+                c.country?.let { trackSources += it.source }
+                c.language?.let { trackSources += it.source }
+                c.decade?.let { trackSources += it.source }
+                trackSources.forEach { s -> sourceCounts[s] = (sourceCounts[s] ?: 0) + 1 }
+                if (c.moods.isNotEmpty()) withMoodCount++
+                c.reviewReasons.forEach { r -> reasonCounts[r] = (reasonCounts[r] ?: 0) + 1 }
+            }
+
+            runLog.appendRaw("")
+            runLog.append("=== Resumen final ===")
+            runLog.appendRaw("Duración total: ${totalCounter.elapsedLabel()} · Procesadas: ${summary.totalTracks} · Con Mood: $withMoodCount")
+            runLog.appendRaw(
+                "Canciones con datos por fuente: " +
+                    sourceCounts.entries.filter { it.value > 0 }.joinToString(" · ") { "${it.key.label}=${it.value}" }
+            )
+            runLog.appendRaw(totalCounter.summaryLine("Totales de red y caché"))
+            if (reasonCounts.isEmpty()) {
+                runLog.appendRaw("Por revisar: 0 canciones.")
+            } else {
+                runLog.appendRaw(
+                    "Por revisar (${summary.reviewCount} canciones) por motivo: " +
+                        reasonCounts.entries.sortedByDescending { it.value }.joinToString(" · ") { "${it.key.label}=${it.value}" }
+                )
+            }
+
             if (summary.rateLimited) {
-                runLog.append("Gemini devolvió HTTP 429 (reintento en ${summary.retryAfterSeconds ?: 30} s).")
+                runLog.append("Gemini devolvió HTTP 429 (reintento en ${summary.retryAfterSeconds ?: 30}s).")
                 if (runAttemptCount < 3) return Result.retry()
             } else if (summary.errorMessage != null) {
                 runLog.append("Aviso IA: ${summary.errorMessage}")
             }
 
             val msg = buildString {
-                append("Clasificación lista: ${summary.totalTracks} canciones")
-                if (summary.aiBatchesSent > 0) append(", IA actualizó ${summary.aiUpdatedTracks}")
-                append(", ${summary.reviewCount} por revisar.")
+                append("Clasificación lista (${totalCounter.elapsedLabel()}): ${summary.totalTracks} canciones, ")
+                append("$withMoodCount con ambiente, ${summary.reviewCount} por revisar.")
                 if (summary.rateLimited) append(" Gemini devolvió límite 429; lo confirmado se conservó.")
                 else if (summary.errorMessage != null) append(" Aviso IA: ${summary.errorMessage}")
             }
-            runLog.append(msg)
             Result.success(workDataOf(KEY_MESSAGE to msg, KEY_REVIEW_COUNT to summary.reviewCount))
         } catch (e: Exception) {
             val err = "Error al clasificar: ${e.message ?: e.javaClass.simpleName}"
@@ -341,8 +448,9 @@ class ClassifyWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(c
         }
     }
 
-    private fun paused(runLog: AnalysisRunLog): Result {
+    private fun paused(runLog: AnalysisRunLog, counter: StageCounter): Result {
         runLog.append("Clasificación detenida por el usuario (progreso y cachés guardados).")
+        runLog.appendRaw(counter.summaryLine("Parcial hasta pausa"))
         return Result.success(workDataOf(KEY_MESSAGE to "Clasificación detenida (progreso guardado)."))
     }
 

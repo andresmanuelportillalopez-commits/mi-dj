@@ -20,12 +20,15 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import android.content.ClipData
+import android.content.ClipboardManager
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Rule
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ClearAll
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.DoneAll
@@ -64,6 +67,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -74,6 +78,7 @@ import com.midj.core.Taxonomy
 import com.midj.core.classify.Countries
 import com.midj.core.classify.DataSource
 import com.midj.core.classify.Languages
+import com.midj.core.classify.Mood
 
 private fun sourceLabel(raw: String?): String =
     raw?.let { runCatching { DataSource.valueOf(it).label }.getOrNull() } ?: "Sin datos"
@@ -471,6 +476,7 @@ fun TrackClassifyScreen(
 
         val currentGenres = remember(data.genresJson) { SourcedJson.decode(data.genresJson) }
         val currentSubs = remember(data.subgenresJson) { SourcedJson.decode(data.subgenresJson) }
+        val currentMoods = remember(data.moodsJson) { SourcedJson.decode(data.moodsJson) }
         val (initialGenres, initialSubs) = remember(data.genresJson, data.subgenresJson) {
             Taxonomy.migrateLegacy(currentGenres.map { it.value }, currentSubs.map { it.value })
         }
@@ -481,6 +487,9 @@ fun TrackClassifyScreen(
         }
         var selectedSubs by remember(data.track.id, data.subgenresJson) {
             mutableStateOf(initialSubs.toSet())
+        }
+        var selectedMoods by remember(data.track.id, data.moodsJson) {
+            mutableStateOf(currentMoods.map { it.value }.toSet())
         }
         var selectedCountry by remember(data.track.id, data.clsCountry) {
             mutableStateOf(data.clsCountry)
@@ -508,12 +517,14 @@ fun TrackClassifyScreen(
 
         val hasManual = currentGenres.any { it.source == DataSource.MANUAL } ||
             currentSubs.any { it.source == DataSource.MANUAL } ||
+            currentMoods.any { it.source == DataSource.MANUAL } ||
             data.clsLanguageSource == DataSource.MANUAL.name ||
             data.clsDecadeSource == DataSource.MANUAL.name
 
         val classifyingId by vm.singleClassifyingTrackId.collectAsState()
         val isAnalyzing = classifyingId == data.track.id
         var logExpanded by rememberSaveable(data.track.id) { mutableStateOf(false) }
+        val context = LocalContext.current
 
         Column(
             Modifier.fillMaxSize().padding(pad).verticalScroll(rememberScrollState()).padding(16.dp),
@@ -544,7 +555,7 @@ fun TrackClassifyScreen(
                 }
             }
 
-            // Clasificar únicamente esta canción (cascada gratuita: MB → Deezer → iTunes → Wikidata + IA si activa)
+            // Clasificar únicamente esta canción
             if (isAnalyzing) {
                 Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh)) {
                     Row(
@@ -567,18 +578,32 @@ fun TrackClassifyScreen(
                 )
             }
 
-            // Sección plegable «Último análisis» (3–5 líneas claras)
+            // Sección plegable «Último análisis» con botón rápido para copiar
             Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)) {
                 Column(Modifier.fillMaxWidth()) {
                     Row(
-                        Modifier.fillMaxWidth().clickable { logExpanded = !logExpanded }.padding(16.dp),
+                        Modifier.fillMaxWidth().clickable { logExpanded = !logExpanded }
+                            .padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text("Último análisis", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
-                        Icon(
-                            if (logExpanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
-                            if (logExpanded) "Ocultar análisis" else "Ver análisis",
-                        )
+                        if (!data.analysisLog.isNullOrBlank()) {
+                            IconButton(
+                                onClick = {
+                                    val cm = context.getSystemService(ClipboardManager::class.java)
+                                    cm.setPrimaryClip(ClipData.newPlainText("Análisis Mi DJ", data.analysisLog))
+                                },
+                                modifier = Modifier.size(44.dp),
+                            ) {
+                                Icon(Icons.Filled.ContentCopy, "Copiar análisis")
+                            }
+                        }
+                        IconButton(onClick = { logExpanded = !logExpanded }, modifier = Modifier.size(44.dp)) {
+                            Icon(
+                                if (logExpanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                                if (logExpanded) "Ocultar análisis" else "Ver análisis",
+                            )
+                        }
                     }
                     if (logExpanded) {
                         HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
@@ -595,10 +620,15 @@ fun TrackClassifyScreen(
                 }
             }
 
-            // Origen de cada dato actual (regla 7)
+            // Origen de cada dato actual (incluyendo Estado de ánimo)
             Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text("Origen de los datos actuales", style = MaterialTheme.typography.titleMedium)
+                    OriginLine(
+                        "Estado de ánimo",
+                        if (currentMoods.isEmpty()) "Sin asignar"
+                        else currentMoods.joinToString(", ") { "${Mood.fromId(it.value)?.label ?: it.value} [${it.source.label}]" },
+                    )
                     OriginLine(
                         "Géneros",
                         if (currentGenres.isEmpty()) "Sin confirmar"
@@ -629,6 +659,18 @@ fun TrackClassifyScreen(
 
             // Editor manual (siempre gana)
             Text("Corrección manual (tu corrección siempre manda)", style = MaterialTheme.typography.titleMedium)
+
+            Text("Estado de ánimo / Ambiente", style = MaterialTheme.typography.bodyLarge)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Mood.entries.forEach { m ->
+                    val on = m.id in selectedMoods
+                    FilterChip(
+                        selected = on,
+                        onClick = { selectedMoods = if (on) selectedMoods - m.id else selectedMoods + m.id },
+                        label = { Text(m.label) },
+                    )
+                }
+            }
 
             Text("Géneros (puedes marcar varios para fusiones)", style = MaterialTheme.typography.bodyLarge)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -695,7 +737,7 @@ fun TrackClassifyScreen(
                 }
             }
 
-            // Fase 4: Propagación manual por artista (100 % sin conexión)
+            // Propagación manual por artista (incluye país, género base y estado de ánimo)
             if (mainArtistId != null && artistTrackCount > 1) {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
@@ -709,7 +751,7 @@ fun TrackClassifyScreen(
                         Spacer(Modifier.width(6.dp))
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(
-                                "Aplicar país y género base a todas las canciones de $mainArtistName ($artistTrackCount canciones)",
+                                "Aplicar país, género base y estado de ánimo a todas las canciones de $mainArtistName ($artistTrackCount canciones)",
                                 style = MaterialTheme.typography.bodyLarge,
                             )
                             Text(
@@ -729,6 +771,7 @@ fun TrackClassifyScreen(
                 onClick = {
                     val gArg = selectedGenres.toList().takeIf { it.isNotEmpty() }
                     val sArg = selectedSubs.toList().takeIf { it.isNotEmpty() || selectedGenres.isNotEmpty() }
+                    val mArg = selectedMoods.toList().takeIf { it.isNotEmpty() }
                     if (propagateToArtist && mainArtistId != null && artistTrackCount > 1) {
                         vm.applyTrackManualWithArtistPropagation(
                             trackId = data.track.id,
@@ -739,6 +782,7 @@ fun TrackClassifyScreen(
                             language = selectedLang,
                             decade = selectedDecade,
                             artistCountry = selectedCountry,
+                            moods = mArg,
                         )
                     } else {
                         vm.applyBatchTrackCorrection(
@@ -748,6 +792,7 @@ fun TrackClassifyScreen(
                             language = selectedLang,
                             decade = selectedDecade,
                             artistCountry = selectedCountry,
+                            moods = mArg,
                         )
                     }
                     onBack()

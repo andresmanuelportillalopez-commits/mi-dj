@@ -82,6 +82,19 @@ object AiResultMerger {
             }
         }
 
+        val mergedMoods = if (manualTrack?.moods?.isNotEmpty() == true) {
+            base.moods
+        } else {
+            val fromNew = MoodClassifier.classify(
+                manualMoods = emptyList(),
+                genres = genres.keys,
+                subgenres = subgenres.keys,
+                fileTagGenres = emptyList(),
+                language = language?.value,
+            )
+            if (base.moods.isNotEmpty()) base.moods else fromNew
+        }
+
         // Si después de IA sigue faltando algo que era difícil, se mantiene en Por revisar.
         val updated = base.copy(
             genres = genres.values.toList(),
@@ -89,6 +102,7 @@ object AiResultMerger {
             country = country,
             language = language,
             reviewReasons = reasons,
+            moods = mergedMoods,
         )
         return updated to newArtistCountry
     }

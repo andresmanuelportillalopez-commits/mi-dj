@@ -9,8 +9,8 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * Registro ligero en archivo plano (sin inflar la base de datos SQLite).
- * Guarda únicamente los últimos 200 eventos de la última corrida de clasificación.
+ * Registro de diagnóstico en archivo plano (sin inflar la base de datos SQLite).
+ * Guarda los últimos 800 eventos de la última corrida (encabezado, etapas, consultas HTTP y resumen).
  */
 class AnalysisRunLog(context: Context) {
 
@@ -39,6 +39,12 @@ class AnalysisRunLog(context: Context) {
         persist(next)
     }
 
+    fun appendRaw(line: String) = synchronized(lock) {
+        val next = (_lines.value + line).takeLast(MAX_LINES)
+        _lines.value = next
+        persist(next)
+    }
+
     fun clear() = synchronized(lock) {
         _lines.value = emptyList()
         runCatching { if (file.exists()) file.delete() }
@@ -51,6 +57,6 @@ class AnalysisRunLog(context: Context) {
     }
 
     companion object {
-        private const val MAX_LINES = 200
+        private const val MAX_LINES = 800
     }
 }

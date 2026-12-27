@@ -17,6 +17,7 @@ import kotlinx.serialization.json.longOrNull
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.net.SocketTimeoutException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
@@ -24,13 +25,11 @@ data class DeezerTrackResult(
     val genres: List<String>,
     val year: Int?,
     val trace: String,
+    val stats: HttpStats = HttpStats(),
 )
 
 /**
- * Cliente gratuito de Deezer API (sin clave API):
- *  1. Busca primero por ISRC (`https://api.deezer.com/track/isrc:{ISRC}`).
- *  2. Si falla o no hay ISRC, busca por artista + título con coincidencia estricta.
- *  3. Consulta el álbum (`/album/{id}`, cacheado en memoria durante la corrida) para géneros y fecha.
+ * Cliente gratuito de Deezer API (sin clave API) con métricas HTTP, latencia y dato crudo.
  */
 class DeezerClient {
 
@@ -48,17 +47,21 @@ class DeezerClient {
 
     suspend fun lookupTrack(isrc: String?, artist: String, title: String): DeezerTrackResult {
         var trackObj: JsonObject? = null
-        var via = ""
+        var keyUsed = ""
+        var totalLatency = 0L
+        var lastStats = HttpStats()
 
         // 1. Por ISRC
         val cleanIsrc = isrc?.trim()?.uppercase()
         if (!cleanIsrc.isNullOrEmpty()) {
-            val body = getJson("https://api.deezer.com/track/isrc:$cleanIsrc")
-            if (body != null) {
-                val obj = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull()
+            val http = getJson("https://api.deezer.com/track/isrc:$cleanIsrc")
+            lastStats = http.stats
+            totalLatency += http.stats.latencyMs
+            if (http.body != null) {
+                val obj = runCatching { json.parseToJsonElement(http.body).jsonObject }.getOrNull()
                 if (obj != null && obj["error"] == null && obj["id"] != null) {
                     trackObj = obj
-                    via = "ISRC $cleanIsrc"
+                    keyUsed = "ISRC=$cleanIsrc"
                 }
             }
         }
@@ -71,20 +74,27 @@ class DeezerClient {
                 .addQueryParameter("q", "artist:\"$cleanA\" track:\"$cleanT\"")
                 .addQueryParameter("limit", "5")
                 .build()
-            val body = getJson(url.toString())
-            if (body != null) {
-                val data = runCatching { json.parseToJsonElement(body).jsonObject["data"]?.jsonArray }.getOrNull()
+            val http = getJson(url.toString())
+            lastStats = http.stats
+            totalLatency += http.stats.latencyMs
+            if (http.body != null) {
+                val data = runCatching { json.parseToJsonElement(http.body).jsonObject["data"]?.jsonArray }.getOrNull()
                 trackObj = data?.map { it.jsonObject }?.firstOrNull { item ->
                     val foundArtist = item["artist"]?.jsonObject?.get("name")?.jsonPrimitive?.content ?: ""
                     val foundTitle = item["title"]?.jsonPrimitive?.content ?: ""
                     matchesStrictly(artist, foundArtist) && matchesStrictly(title, foundTitle)
                 }
-                if (trackObj != null) via = "búsqueda exacta"
+                if (trackObj != null) keyUsed = "Artista+Título"
             }
         }
 
+        val finalStats = lastStats.copy(latencyMs = totalLatency)
         if (trackObj == null) {
-            return DeezerTrackResult(emptyList(), null, "Deezer: sin coincidencia exacta.")
+            return DeezerTrackResult(
+                emptyList(), null,
+                "RED · Deezer (${cleanIsrc?.let { "ISRC=$it/" } ?: ""}Artista+Título) · ${finalStats.format()} · sin coincidencia → pasa a iTunes",
+                finalStats,
+            )
         }
 
         val trackYear = DecadeRules.parseYear(trackObj["release_date"]?.jsonPrimitive?.content)
@@ -93,14 +103,18 @@ class DeezerClient {
 
         val genres = albumMeta?.genres.orEmpty()
         val year = albumMeta?.year ?: trackYear
-        val gText = if (genres.isEmpty()) "sin género" else genres.joinToString(", ")
-        val yText = year?.toString() ?: "sin año"
-        return DeezerTrackResult(genres, year, "Deezer ($via): género $gText, año $yText.")
+        val rawStr = "${if (genres.isEmpty()) "—" else genres.joinToString("/")} · ${year ?: "—"}"
+        return DeezerTrackResult(
+            genres, year,
+            "RED · Deezer ($keyUsed) · ${finalStats.format()} · raw=\"$rawStr\"",
+            finalStats,
+        )
     }
 
     private suspend fun lookupAlbum(albumId: Long): AlbumMeta {
         albumCache[albumId]?.let { return it }
-        val body = getJson("https://api.deezer.com/album/$albumId") ?: return AlbumMeta(emptyList(), null)
+        val http = getJson("https://api.deezer.com/album/$albumId")
+        val body = http.body ?: return AlbumMeta(emptyList(), null)
         val meta = runCatching {
             val obj = json.parseToJsonElement(body).jsonObject
             if (obj["error"] != null) return AlbumMeta(emptyList(), null)
@@ -116,7 +130,14 @@ class DeezerClient {
         return meta
     }
 
-    private suspend fun getJson(url: String): String? = withContext(Dispatchers.IO) {
+    private data class HttpOutcome(val body: String?, val stats: HttpStats)
+
+    private suspend fun getJson(url: String): HttpOutcome = withContext(Dispatchers.IO) {
+        var code: Int? = null
+        var latency = 0L
+        var timedOut = false
+        var retries = 0
+
         repeat(2) { attempt ->
             rateMutex.withLock {
                 val now = System.currentTimeMillis()
@@ -124,27 +145,36 @@ class DeezerClient {
                 if (wait > 0) delay(wait)
                 lastRequestMs = System.currentTimeMillis()
             }
-            val req = Request.Builder()
-                .url(url)
-                .header("Accept", "application/json")
-                .build()
-            val body = runCatching {
+            val req = Request.Builder().url(url).header("Accept", "application/json").build()
+            val t0 = System.currentTimeMillis()
+            val body = try {
                 client.newCall(req).execute().use { resp ->
+                    latency = System.currentTimeMillis() - t0
+                    code = resp.code
+                    timedOut = false
                     if (resp.code == 200) resp.body?.string() else null
                 }
-            }.getOrNull()
+            } catch (e: Exception) {
+                latency = System.currentTimeMillis() - t0
+                code = null
+                timedOut = e is SocketTimeoutException
+                null
+            }
             if (body != null) {
                 val quotaError = runCatching {
                     json.parseToJsonElement(body).jsonObject["error"]?.jsonObject
                         ?.get("code")?.jsonPrimitive?.intOrNull == 4
                 }.getOrDefault(false)
-                if (!quotaError) return@withContext body
-                if (attempt == 0) delay(2500L)
+                if (!quotaError) return@withContext HttpOutcome(body, HttpStats(code, latency, retries, timedOut))
+                if (attempt == 0) {
+                    retries++
+                    delay(2500L)
+                }
             } else {
-                return@withContext null
+                return@withContext HttpOutcome(null, HttpStats(code, latency, retries, timedOut))
             }
         }
-        null
+        HttpOutcome(null, HttpStats(code, latency, retries, timedOut))
     }
 
     companion object {

@@ -5,14 +5,9 @@ import com.midj.core.TextNorm
 import com.midj.core.classify.DataSource
 
 /**
- * Motor de filtros exactos sin conexión (Fase 3).
- * Reglas:
- *  - "cumbia" → cumbia y todos sus subgéneros (chicha incluida), de cualquier país.
- *  - "cumbia peruana" → solo país PE confirmado.
- *  - "chicha" → solo subgénero chicha.
- *  - "salsa sin Marc Anthony" → excluye canciones donde aparezca como principal O como colaborador.
- *  - Exclusiones activas (por hoy hasta medianoche, o para siempre) se aplican siempre.
- *  - Sin resultados → devuelve lista vacía; NUNCA rellena con otras canciones.
+ * Motor de filtros exactos sin conexión (Fases 3, 4 y 5).
+ * Lógica: OR dentro de la misma fila (ej. varios géneros, países o estados de ánimo)
+ * y AND entre filas distintas. Sin resultados devuelve lista vacía (nunca rellena).
  */
 object FilterEngine {
 
@@ -42,51 +37,45 @@ object FilterEngine {
             if (exclGenres.any { g -> Taxonomy.matches(t.genres, t.subgenres, genreFilter = g) }) return@filter false
             if (exclSubgenres.any { s -> s in t.subgenres }) return@filter false
 
-            // 2. Géneros (incluyen todos sus subgéneros y fusiones)
+            // 2. Estado de ánimo (OR dentro de la fila)
+            if (filter.moods.isNotEmpty()) {
+                if (filter.moods.none { it in t.moods }) return@filter false
+            }
+
+            // 3. Géneros (OR dentro de la fila; incluyen subgéneros y fusiones)
             if (filter.genres.isNotEmpty()) {
                 val ok = filter.genres.any { g -> Taxonomy.matches(t.genres, t.subgenres, genreFilter = g) }
                 if (!ok) return@filter false
             }
 
-            // 3. Subgéneros (exactos)
+            // 4. Subgéneros (OR dentro de la fila)
             if (filter.subgenres.isNotEmpty()) {
                 val ok = filter.subgenres.any { s -> s in t.subgenres }
                 if (!ok) return@filter false
             }
 
-            // 4. País (solo si confirmado)
+            // 5. País (OR dentro de la fila; solo si confirmado)
             if (filter.countries.isNotEmpty()) {
                 if (t.country == null || t.country !in filter.countries) return@filter false
             }
 
-            // 5. Idioma
+            // 6. Idioma (OR dentro de la fila)
             if (filter.languages.isNotEmpty()) {
                 if (t.language == null || t.language !in filter.languages) return@filter false
             }
 
-            // 6. Década
+            // 7. Década (OR dentro de la fila)
             if (filter.decades.isNotEmpty()) {
                 if (t.decade == null || t.decade !in filter.decades) return@filter false
             }
 
-            // 7. Origen / Por revisar
+            // 8. Origen / Por revisar (OR dentro de la fila)
             if (filter.origins.isNotEmpty()) {
-                val ok = filter.origins.any { origin ->
-                    when (origin) {
-                        OriginFilter.MANUAL -> DataSource.MANUAL in t.sources
-                        OriginFilter.TAG -> DataSource.TAG in t.sources
-                        OriginFilter.MUSICBRAINZ -> DataSource.MUSICBRAINZ in t.sources
-                        OriginFilter.DEEZER -> DataSource.DEEZER in t.sources
-                        OriginFilter.ITUNES -> DataSource.ITUNES in t.sources
-                        OriginFilter.WIKIDATA -> DataSource.WIKIDATA in t.sources
-                        OriginFilter.AI -> DataSource.AI in t.sources
-                        OriginFilter.NEEDS_REVIEW -> t.needsReview
-                    }
-                }
+                val ok = filter.origins.any { origin -> matchesOrigin(t, origin) }
                 if (!ok) return@filter false
             }
 
-            // 8. Texto libre restante (artista, título o álbum)
+            // 9. Texto libre restante
             if (freeText != null) {
                 val ok = t.allArtistsNormalized.any { it.contains(freeText) } ||
                     TextNorm.normalize(t.artistDisplay).contains(freeText) ||
@@ -97,6 +86,18 @@ object FilterEngine {
 
             true
         }
+    }
+
+    internal fun matchesOrigin(t: FilterableTrack, origin: OriginFilter): Boolean = when (origin) {
+        OriginFilter.MANUAL -> DataSource.MANUAL in t.sources
+        OriginFilter.TAG -> DataSource.TAG in t.sources
+        OriginFilter.RULES -> DataSource.RULES in t.sources
+        OriginFilter.MUSICBRAINZ -> DataSource.MUSICBRAINZ in t.sources
+        OriginFilter.DEEZER -> DataSource.DEEZER in t.sources
+        OriginFilter.ITUNES -> DataSource.ITUNES in t.sources
+        OriginFilter.WIKIDATA -> DataSource.WIKIDATA in t.sources
+        OriginFilter.AI -> DataSource.AI in t.sources
+        OriginFilter.NEEDS_REVIEW -> t.needsReview
     }
 
     private fun matchesAnyArtist(trackArtists: Set<String>, excluded: Set<String>): Boolean =

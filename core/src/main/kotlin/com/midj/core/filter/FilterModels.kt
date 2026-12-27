@@ -34,6 +34,7 @@ data class ExclusionRule(
 enum class OriginFilter(val label: String) {
     MANUAL("Manual"),
     TAG("Etiqueta"),
+    RULES("Reglas"),
     MUSICBRAINZ("MusicBrainz"),
     DEEZER("Deezer"),
     ITUNES("iTunes"),
@@ -44,6 +45,7 @@ enum class OriginFilter(val label: String) {
 
 @Serializable
 data class DjFilter(
+    val moods: Set<String> = emptySet(),
     val genres: Set<String> = emptySet(),
     val subgenres: Set<String> = emptySet(),
     val countries: Set<String> = emptySet(),
@@ -57,12 +59,13 @@ data class DjFilter(
     val rawQuery: String = "",
 ) {
     val isEmpty: Boolean
-        get() = genres.isEmpty() && subgenres.isEmpty() && countries.isEmpty() &&
+        get() = moods.isEmpty() && genres.isEmpty() && subgenres.isEmpty() && countries.isEmpty() &&
             languages.isEmpty() && decades.isEmpty() && origins.isEmpty() &&
             excludeArtists.isEmpty() && excludeGenres.isEmpty() && excludeSubgenres.isEmpty() &&
             freeText.isNullOrBlank()
 
     fun mergeWith(other: DjFilter): DjFilter = DjFilter(
+        moods = moods + other.moods,
         genres = genres + other.genres,
         subgenres = subgenres + other.subgenres,
         countries = countries + other.countries,
@@ -84,7 +87,7 @@ object DjFilterCodec {
     fun decode(raw: String): DjFilter = runCatching { json.decodeFromString<DjFilter>(raw) }.getOrDefault(DjFilter())
 }
 
-/** Proyección pura de una canción lista para filtrarse sin dependencias de Android. */
+/** Proyección pura de una canción lista para filtrarse y calcular facetas sin Android. */
 data class FilterableTrack(
     val trackId: Long,
     val title: String,
@@ -94,6 +97,7 @@ data class FilterableTrack(
     val allArtistsNormalized: Set<String>,
     val genres: Set<String>,
     val subgenres: Set<String>,
+    val moods: Set<String> = emptySet(),
     val country: String?,
     val language: String?,
     val decade: Int?,

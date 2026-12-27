@@ -15,6 +15,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.net.SocketTimeoutException
 import java.util.concurrent.TimeUnit
 
 data class WikidataArtistResult(
@@ -22,12 +23,12 @@ data class WikidataArtistResult(
     val country: String?,
     val genres: List<String>,
     val trace: String,
+    val stats: HttpStats = HttpStats(),
 )
 
 /**
- * Cliente gratuito de Wikidata API (sin clave API, cacheado 1 sola vez por artista en Room):
- *  - Busca la entidad musical exacta (filtrando por descripción de banda/cantante/orquesta/músico).
- *  - Lee `P495` (país de origen) / `P27` (nacionalidad) y `P136` (género musical).
+ * Cliente gratuito de Wikidata API (P495/P27 país y P136 género, cacheado 1 sola vez por artista)
+ * con métricas HTTP, latencia y dato crudo.
  */
 class WikidataClient(contact: String) {
 
@@ -51,15 +52,29 @@ class WikidataClient(contact: String) {
         val clean = artistName.trim()
         if (clean.isEmpty()) return WikidataArtistResult(null, null, emptyList(), "Wikidata: sin nombre de artista.")
 
-        val qid = searchMusicEntity(clean, "es") ?: searchMusicEntity(clean, "en")
-            ?: return WikidataArtistResult(null, null, emptyList(), "Wikidata «$clean»: sin entidad musical exacta.")
+        var totalMs = 0L
+        var lastStats = HttpStats()
 
-        val entity = fetchEntity(qid, "claims")
-            ?: return WikidataArtistResult(qid, null, emptyList(), "Wikidata «$clean» ($qid): sin datos.")
-        val claims = entity["claims"]?.jsonObject
-            ?: return WikidataArtistResult(qid, null, emptyList(), "Wikidata «$clean» ($qid): sin propiedades.")
+        val (qidEs, stEs) = searchMusicEntity(clean, "es")
+        totalMs += stEs.latencyMs; lastStats = stEs
+        val qid = qidEs ?: run {
+            val (qidEn, stEn) = searchMusicEntity(clean, "en")
+            totalMs += stEn.latencyMs; lastStats = stEn
+            qidEn
+        }
+        if (qid == null) {
+            val st = lastStats.copy(latencyMs = totalMs)
+            return WikidataArtistResult(null, null, emptyList(), "RED · Wikidata «$clean» · ${st.format()} · sin entidad musical exacta", st)
+        }
 
-        // País: P495 (país de origen) primero, luego P27 (nacionalidad).
+        val (entity, stEnt) = fetchEntity(qid, "claims")
+        totalMs += stEnt.latencyMs; lastStats = stEnt
+        val claims = entity?.get("claims")?.jsonObject
+        if (claims == null) {
+            val st = lastStats.copy(latencyMs = totalMs)
+            return WikidataArtistResult(qid, null, emptyList(), "RED · Wikidata «$clean» (QID=$qid) · ${st.format()} · sin propiedades", st)
+        }
+
         val countryQids = extractItemIds(claims, "P495") + extractItemIds(claims, "P27")
         var country: String? = null
         for (cQid in countryQids) {
@@ -67,16 +82,19 @@ class WikidataClient(contact: String) {
             if (country != null) break
         }
 
-        // Géneros: P136 (resolución directa por QID conocido + etiquetas en 1 sola llamada para los demás).
         val genreQids = extractItemIds(claims, "P136").take(5)
-        val genres = resolveGenreLabels(genreQids)
-
-        val cText = country ?: "sin país"
-        val gText = if (genres.isEmpty()) "sin géneros" else genres.joinToString(", ")
-        return WikidataArtistResult(qid, country, genres, "Wikidata «$clean» ($qid): país $cText, géneros: $gText.")
+        val (genres, stGen) = resolveGenreLabels(genreQids)
+        totalMs += stGen.latencyMs
+        val finalStats = lastStats.copy(latencyMs = totalMs)
+        val rawStr = "country=${country ?: "—"}, genres=${if (genres.isEmpty()) "—" else genres.joinToString("/")}"
+        return WikidataArtistResult(
+            qid, country, genres,
+            "RED · Wikidata «$clean» (QID=$qid) · ${finalStats.format()} · raw=\"$rawStr\"",
+            finalStats,
+        )
     }
 
-    private suspend fun searchMusicEntity(name: String, lang: String): String? {
+    private suspend fun searchMusicEntity(name: String, lang: String): Pair<String?, HttpStats> {
         val url = "https://www.wikidata.org/w/api.php".toHttpUrl().newBuilder()
             .addQueryParameter("action", "wbsearchentities")
             .addQueryParameter("search", name)
@@ -86,12 +104,12 @@ class WikidataClient(contact: String) {
             .addQueryParameter("limit", "6")
             .addQueryParameter("format", "json")
             .build()
-        val body = getJson(url.toString()) ?: return null
+        val http = getJson(url.toString())
+        val body = http.body ?: return null to http.stats
         val targetNorm = TextNorm.normalize(name)
-        return runCatching {
-            val arr = json.parseToJsonElement(body).jsonObject["search"]?.jsonArray ?: return null
-            val items = arr.map { it.jsonObject }
-            items.firstOrNull { item ->
+        val qid = runCatching {
+            val arr = json.parseToJsonElement(body).jsonObject["search"]?.jsonArray ?: return null to http.stats
+            arr.map { it.jsonObject }.firstOrNull { item ->
                 val label = TextNorm.normalize(item["label"]?.jsonPrimitive?.content ?: "")
                 val matchText = TextNorm.normalize(item["match"]?.jsonObject?.get("text")?.jsonPrimitive?.content ?: "")
                 val desc = TextNorm.normalize(item["description"]?.jsonPrimitive?.content ?: "")
@@ -100,30 +118,33 @@ class WikidataClient(contact: String) {
                 exactName && isMusic
             }?.get("id")?.jsonPrimitive?.content
         }.getOrNull()
+        return qid to http.stats
     }
 
-    private suspend fun fetchEntity(qid: String, props: String): JsonObject? {
+    private suspend fun fetchEntity(qid: String, props: String): Pair<JsonObject?, HttpStats> {
         val url = "https://www.wikidata.org/w/api.php".toHttpUrl().newBuilder()
             .addQueryParameter("action", "wbgetentities")
             .addQueryParameter("ids", qid)
             .addQueryParameter("props", props)
             .addQueryParameter("format", "json")
             .build()
-        val body = getJson(url.toString()) ?: return null
-        return runCatching {
+        val http = getJson(url.toString())
+        val body = http.body ?: return null to http.stats
+        val obj = runCatching {
             json.parseToJsonElement(body).jsonObject["entities"]?.jsonObject?.get(qid)?.jsonObject
         }.getOrNull()
+        return obj to http.stats
     }
 
     private suspend fun fetchIso2FromCountryQid(countryQid: String): String? {
-        val ent = fetchEntity(countryQid, "claims") ?: return null
-        val iso = ent["claims"]?.jsonObject?.get("P297")?.jsonArray?.firstOrNull()?.jsonObject
+        val (ent, _) = fetchEntity(countryQid, "claims")
+        val iso = ent?.get("claims")?.jsonObject?.get("P297")?.jsonArray?.firstOrNull()?.jsonObject
             ?.get("mainsnak")?.jsonObject?.get("datavalue")?.jsonObject?.get("value")?.jsonPrimitive?.content
         return Countries.normalize(iso)
     }
 
-    private suspend fun resolveGenreLabels(qids: List<String>): List<String> {
-        if (qids.isEmpty()) return emptyList()
+    private suspend fun resolveGenreLabels(qids: List<String>): Pair<List<String>, HttpStats> {
+        if (qids.isEmpty()) return emptyList<String>() to HttpStats()
         val url = "https://www.wikidata.org/w/api.php".toHttpUrl().newBuilder()
             .addQueryParameter("action", "wbgetentities")
             .addQueryParameter("ids", qids.joinToString("|"))
@@ -131,15 +152,17 @@ class WikidataClient(contact: String) {
             .addQueryParameter("languages", "es|en")
             .addQueryParameter("format", "json")
             .build()
-        val body = getJson(url.toString()) ?: return emptyList()
-        return runCatching {
-            val entities = json.parseToJsonElement(body).jsonObject["entities"]?.jsonObject ?: return emptyList()
+        val http = getJson(url.toString())
+        val body = http.body ?: return emptyList<String>() to http.stats
+        val list = runCatching {
+            val entities = json.parseToJsonElement(body).jsonObject["entities"]?.jsonObject ?: return emptyList<String>() to http.stats
             qids.mapNotNull { id ->
                 val labels = entities[id]?.jsonObject?.get("labels")?.jsonObject ?: return@mapNotNull null
                 labels["es"]?.jsonObject?.get("value")?.jsonPrimitive?.content
                     ?: labels["en"]?.jsonObject?.get("value")?.jsonPrimitive?.content
             }.distinct()
         }.getOrDefault(emptyList())
+        return list to http.stats
     }
 
     private fun extractItemIds(claims: JsonObject, prop: String): List<String> {
@@ -152,7 +175,9 @@ class WikidataClient(contact: String) {
         }.distinct()
     }
 
-    private suspend fun getJson(url: String): String? = withContext(Dispatchers.IO) {
+    private data class HttpOutcome(val body: String?, val stats: HttpStats)
+
+    private suspend fun getJson(url: String): HttpOutcome = withContext(Dispatchers.IO) {
         rateMutex.withLock {
             val now = System.currentTimeMillis()
             val wait = MIN_INTERVAL_MS - (now - lastRequestMs)
@@ -164,17 +189,24 @@ class WikidataClient(contact: String) {
             .header("User-Agent", userAgent)
             .header("Accept", "application/json")
             .build()
-        runCatching {
+        val t0 = System.currentTimeMillis()
+        var code: Int? = null
+        var timedOut = false
+        val body = try {
             client.newCall(req).execute().use { resp ->
+                code = resp.code
                 if (resp.code == 200) resp.body?.string() else null
             }
-        }.getOrNull()
+        } catch (e: Exception) {
+            timedOut = e is SocketTimeoutException
+            null
+        }
+        HttpOutcome(body, HttpStats(code, System.currentTimeMillis() - t0, 0, timedOut))
     }
 
     companion object {
         private const val MIN_INTERVAL_MS = 500L
 
-        /** Tabla directa QID → código ISO-2 para evitar una llamada extra en los países más comunes. */
         private val countryByQid: Map<String, String> = mapOf(
             "Q419" to "PE", "Q739" to "CO", "Q96" to "MX", "Q414" to "AR", "Q1183" to "PR",
             "Q241" to "CU", "Q786" to "DO", "Q717" to "VE", "Q736" to "EC", "Q298" to "CL",

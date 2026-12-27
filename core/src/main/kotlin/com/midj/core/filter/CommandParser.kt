@@ -93,6 +93,7 @@ object CommandParser {
         "por revisar" to OriginFilter.NEEDS_REVIEW,
         "origen manual" to OriginFilter.MANUAL,
         "origen etiqueta" to OriginFilter.TAG,
+        "origen reglas" to OriginFilter.RULES,
         "origen musicbrainz" to OriginFilter.MUSICBRAINZ,
         "origen deezer" to OriginFilter.DEEZER,
         "origen itunes" to OriginFilter.ITUNES,
@@ -103,6 +104,59 @@ object CommandParser {
         "itunes" to OriginFilter.ITUNES,
         "wikidata" to OriginFilter.WIKIDATA,
     )
+
+    /** Frases de estado de ánimo (se evalúan después de la taxonomía para no cortar "cumbia romántica" / "salsa romántica"). */
+    private val moodPhrases: List<Pair<String, String>> = listOf(
+        "melancolico" to "melancolico",
+        "melancolica" to "melancolico",
+        "melancolicos" to "melancolico",
+        "melancolicas" to "melancolico",
+        "triste" to "melancolico",
+        "tristes" to "melancolico",
+        "tristeza" to "melancolico",
+        "nostalgico" to "melancolico",
+        "nostalgica" to "melancolico",
+        "para llorar" to "melancolico",
+        "romantico" to "romantico",
+        "romantica" to "romantico",
+        "romanticos" to "romantico",
+        "romanticas" to "romantico",
+        "de amor" to "romantico",
+        "tranquilo" to "tranquilo",
+        "tranquila" to "tranquilo",
+        "tranquilos" to "tranquilo",
+        "tranquilas" to "tranquilo",
+        "para enfocarse" to "tranquilo",
+        "para estudiar" to "tranquilo",
+        "para trabajar" to "tranquilo",
+        "enfoque" to "tranquilo",
+        "concentracion" to "tranquilo",
+        "relajado" to "tranquilo",
+        "relajada" to "tranquilo",
+        "relajante" to "tranquilo",
+        "relax" to "tranquilo",
+        "chill" to "tranquilo",
+        "calma" to "tranquilo",
+        "para bailar" to "fiesta",
+        "de fiesta" to "fiesta",
+        "fiesta" to "fiesta",
+        "bailable" to "fiesta",
+        "bailables" to "fiesta",
+        "alegre" to "fiesta",
+        "alegres" to "fiesta",
+        "tono" to "fiesta",
+        "con energia" to "energia",
+        "energia" to "energia",
+        "energetico" to "energia",
+        "energetica" to "energia",
+        "potencia" to "energia",
+        "potente" to "energia",
+        "para entrenar" to "energia",
+        "entrenar" to "energia",
+        "gym" to "energia",
+        "intenso" to "energia",
+        "intensa" to "energia",
+    ).sortedByDescending { it.first.length }
 
     private val decadePatterns: List<Pair<Regex, Int>> = listOf(
         Regex("""\b(?:de\s+los\s+|anos?\s+|los\s+)?(?:19)?50s?\b|\bcincuenta\b""") to 1950,
@@ -139,7 +193,6 @@ object CommandParser {
 
         for (rawExcl in sinParts.drop(1)) {
             if (rawExcl.isEmpty()) continue
-            // Permite "sin Marc Anthony ni Romeo Santos" sin cortar nombres con "&" ni "y".
             val pieces = rawExcl.split(Regex("""\bni\b""")).map { it.trim() }.filter { it.isNotEmpty() }
             for (piece in pieces) {
                 val p = piece.removePrefix("el ").removePrefix("la ").removePrefix("los ").removePrefix("las ").trim()
@@ -152,6 +205,7 @@ object CommandParser {
             }
         }
 
+        val moods = LinkedHashSet<String>()
         val genres = LinkedHashSet<String>()
         val subgenres = LinkedHashSet<String>()
         val countries = LinkedHashSet<String>()
@@ -196,7 +250,16 @@ object CommandParser {
             }
         }
 
-        // 6. Países y gentilicios
+        // 6. Estados de ánimo (después de taxonomía para respetar "cumbia romántica" / "salsa romántica")
+        for ((phrase, moodId) in moodPhrases) {
+            val r = wordRegex(phrase)
+            if (r.containsMatchIn(positive)) {
+                moods += moodId
+                positive = positive.replace(r, " ").collapseSpaces()
+            }
+        }
+
+        // 7. Países y gentilicios
         for ((phrase, code) in countryPhrases) {
             val r = wordRegex(phrase)
             if (r.containsMatchIn(positive)) {
@@ -205,13 +268,14 @@ object CommandParser {
             }
         }
 
-        // 7. Lo que quede (sin palabras vacías) se conserva como búsqueda exacta de texto/artista.
+        // 8. Lo que quede (sin palabras vacías) se conserva como búsqueda exacta de texto/artista.
         val leftover = positive.split(' ')
             .filter { it.isNotBlank() && it !in stopwords }
             .joinToString(" ")
             .ifBlank { null }
 
         return DjFilter(
+            moods = moods,
             genres = genres,
             subgenres = subgenres,
             countries = countries,

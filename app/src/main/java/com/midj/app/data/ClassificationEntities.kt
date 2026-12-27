@@ -63,8 +63,10 @@ data class TrackClassificationEntity(
     val needsReview: Boolean,
     val isDifficult: Boolean,
     val updatedAt: Long,
-    /** Resumen ligero (3–5 líneas) del último análisis de esta canción. */
+    /** Resumen ligero del último análisis de esta canción. */
     val analysisLog: String? = null,
+    /** Estados de ánimo (JSON de SourcedValue) con origen Manual/Etiqueta/Reglas. */
+    @ColumnInfo(defaultValue = "[]") val moodsJson: String = "[]",
 )
 
 /** País y caché de MusicBrainz y Wikidata por artista (consultado una sola vez por artista). */
@@ -116,6 +118,8 @@ data class TrackManualEntity(
     val language: String?,
     val decade: Int?,
     val updatedAt: Long,
+    /** IDs de estado de ánimo separados por coma (vacío = sin override manual). */
+    @ColumnInfo(defaultValue = "") val moods: String = "",
 )
 
 /** Corrección manual de país por artista (siempre gana). */
@@ -126,11 +130,12 @@ data class ArtistManualEntity(
     val updatedAt: Long,
 )
 
-/** Vista combinada canción + su clasificación actual (para biblioteca y "Por revisar"). */
+/** Vista combinada canción + su clasificación actual (para biblioteca, Mi DJ y Por revisar). */
 data class TrackWithClass(
     @Embedded val track: TrackEntity,
     val genresJson: String?,
     val subgenresJson: String?,
+    val moodsJson: String?,
     val clsLanguage: String?,
     val clsLanguageSource: String?,
     val clsDecade: Int?,

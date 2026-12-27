@@ -33,6 +33,7 @@ data class TrackCorrectionItem(
     val subgenres: List<String> = emptyList(),
     val language: String? = null,
     val decade: Int? = null,
+    val moods: List<String> = emptyList(),
 )
 
 object CorrectionsCodec {

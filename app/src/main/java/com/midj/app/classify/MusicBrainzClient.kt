@@ -17,14 +17,19 @@ import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.net.SocketTimeoutException
 import java.util.concurrent.TimeUnit
 
-data class MbOutcome<T>(val data: T?, val trace: String)
+data class MbOutcome<T>(
+    val data: T?,
+    val trace: String,
+    val stats: HttpStats = HttpStats(),
+)
 
 /**
  * Cliente REST de MusicBrainz con límite estricto de 1 consulta cada 1,1 s y User-Agent obligatorio.
- * Solo lectura. Nunca inventa: en búsqueda por nombre solo acepta score >= 95 sin empate.
- * Devuelve siempre una línea clara de traza (`trace`) para el registro ligero.
+ * Mantiene `inc=artist-credits` en `/ws/2/isrc/` (sin `genres`, para evitar HTTP 400).
+ * Reporta código HTTP exacto, latencia en ms, reintentos y dato crudo.
  */
 class MusicBrainzClient(private val contact: String) {
 
@@ -39,44 +44,47 @@ class MusicBrainzClient(private val contact: String) {
 
     private val userAgent = "MiDJ/1.0 (${contact.trim().ifEmpty { "https://github.com/andresmanuelportillalopez-commits/mi-dj" }})"
 
-    /** Consulta por ISRC (vía más fiable): obtiene géneros de grabación y MBID del artista principal. */
+    /** Consulta por ISRC (MANTENER inc=artist-credits sin genres para evitar HTTP 400). */
     suspend fun lookupIsrc(isrc: String): MbOutcome<MbTrackInfo> {
         val clean = isrc.trim().uppercase()
-        if (clean.isEmpty()) return MbOutcome(null, "Sin ISRC en el archivo.")
+        if (clean.isEmpty()) return MbOutcome(null, "MusicBrainz: sin ISRC en el archivo.")
         val url = "https://musicbrainz.org/ws/2/isrc/$clean".toHttpUrl().newBuilder()
             .addQueryParameter("inc", "artist-credits")
             .addQueryParameter("fmt", "json")
             .build()
         val http = getJson(url.toString())
         if (http.body == null) {
-            return MbOutcome(null, "MB ISRC $clean: ${http.statusNote}.")
+            val nextHint = if (http.stats.httpCode == 404) " → pasa a Deezer" else ""
+            return MbOutcome(
+                null,
+                "RED · MusicBrainz ISRC=$clean · ${http.stats.format()}${http.retryNote}$nextHint",
+                http.stats,
+            )
         }
         return runCatching {
             val root = json.parseToJsonElement(http.body).jsonObject
             val recordings = root["recordings"]?.jsonArray
             if (recordings == null || recordings.isEmpty()) {
-                return MbOutcome(null, "MB ISRC $clean: sin grabaciones.")
+                return MbOutcome(null, "RED · MusicBrainz ISRC=$clean · ${http.stats.format()} · sin grabaciones → pasa a Deezer", http.stats)
             }
-            val genres = LinkedHashSet<String>()
             var mbid: String? = null
+            var artistRaw: String? = null
             for (recEl in recordings) {
                 val rec = recEl.jsonObject
                 if (mbid == null) {
-                    mbid = rec["artist-credit"]?.jsonArray?.firstOrNull()?.jsonObject
-                        ?.get("artist")?.jsonObject?.get("id")?.jsonPrimitive?.content
-                }
-                rec["genres"]?.jsonArray?.forEach { g ->
-                    g.jsonObject["name"]?.jsonPrimitive?.content?.let { genres += it }
+                    val artistObj = rec["artist-credit"]?.jsonArray?.firstOrNull()?.jsonObject?.get("artist")?.jsonObject
+                    mbid = artistObj?.get("id")?.jsonPrimitive?.content
+                    artistRaw = artistObj?.get("name")?.jsonPrimitive?.content
                 }
             }
-            val gText = if (genres.isEmpty()) "sin géneros" else "géneros: ${genres.take(4).joinToString(", ")}"
-            val aText = if (mbid != null) "artista MBID hallado" else "sin MBID de artista"
+            val rawNote = if (mbid != null) "raw=\"${artistRaw ?: "?"}\" (MBID=$mbid)" else "sin MBID"
             MbOutcome(
-                MbTrackInfo(recordingGenres = genres.toList(), mainArtistMbid = mbid),
-                "MB ISRC $clean: encontrado ($gText; $aText).",
+                MbTrackInfo(recordingGenres = emptyList(), mainArtistMbid = mbid),
+                "RED · MusicBrainz ISRC=$clean · ${http.stats.format()}${http.retryNote} · $rawNote",
+                http.stats,
             )
         }.getOrElse {
-            MbOutcome(null, "MB ISRC $clean: respuesta inesperada.")
+            MbOutcome(null, "RED · MusicBrainz ISRC=$clean · ${http.stats.format()} · JSON inesperado", http.stats)
         }
     }
 
@@ -87,31 +95,29 @@ class MusicBrainzClient(private val contact: String) {
             .addQueryParameter("fmt", "json")
             .build()
         val http = getJson(url.toString())
+        val label = artistLabel.ifBlank { mbid }
         if (http.body == null) {
-            return MbOutcome(null, "MB artista ${artistLabel.ifBlank { mbid }}: ${http.statusNote}.")
+            return MbOutcome(null, "RED · MusicBrainz Artista=$label · ${http.stats.format()}${http.retryNote}", http.stats)
         }
         return runCatching {
             val obj = json.parseToJsonElement(http.body).jsonObject
             val country = extractCountry(obj)
             val genres = extractGenres(obj)
-            val cText = country ?: "sin país"
-            val gText = if (genres.isEmpty()) "sin géneros" else "géneros: ${genres.take(4).joinToString(", ")}"
+            val rawStr = "country=${country ?: "—"}, genres=${if (genres.isEmpty()) "—" else genres.take(4).joinToString("/")}"
             MbOutcome(
                 MbArtistInfo(mbid = mbid, country = country, genres = genres, ambiguous = false),
-                "MB artista (MBID) ${artistLabel.ifBlank { mbid }}: país $cText, $gText.",
+                "RED · MusicBrainz Artista=$label (MBID) · ${http.stats.format()}${http.retryNote} · raw=\"$rawStr\"",
+                http.stats,
             )
         }.getOrElse {
-            MbOutcome(null, "MB artista ${artistLabel.ifBlank { mbid }}: respuesta inesperada.")
+            MbOutcome(null, "RED · MusicBrainz Artista=$label · ${http.stats.format()} · JSON inesperado", http.stats)
         }
     }
 
-    /**
-     * Búsqueda por nombre cuando no hay ISRC.
-     * Solo acepta si el primer resultado tiene score >= 95 y no hay empate con otro artista.
-     */
+    /** Búsqueda por nombre cuando no hay ISRC. Solo acepta score >= 95 sin empate. */
     suspend fun searchArtistByName(name: String): MbOutcome<MbArtistInfo> {
         val clean = name.trim()
-        if (clean.isEmpty()) return MbOutcome(null, "Sin nombre de artista para buscar en MB.")
+        if (clean.isEmpty()) return MbOutcome(null, "MusicBrainz: sin nombre de artista.")
         val escaped = clean.replace("\\", "\\\\").replace("\"", "\\\"")
         val url = "https://musicbrainz.org/ws/2/artist".toHttpUrl().newBuilder()
             .addQueryParameter("query", "artist:\"$escaped\"")
@@ -120,22 +126,24 @@ class MusicBrainzClient(private val contact: String) {
             .build()
         val http = getJson(url.toString())
         if (http.body == null) {
-            return MbOutcome(null, "MB búsqueda «$clean»: ${http.statusNote}.")
+            return MbOutcome(null, "RED · MusicBrainz búsqueda «$clean» · ${http.stats.format()}${http.retryNote}", http.stats)
         }
         val candidates = runCatching {
-            val arr = json.parseToJsonElement(http.body).jsonObject["artists"]?.jsonArray ?: return MbOutcome(
-                MbArtistInfo(), "MB búsqueda «$clean»: sin resultados."
-            )
+            val arr = json.parseToJsonElement(http.body).jsonObject["artists"]?.jsonArray
+                ?: return MbOutcome(MbArtistInfo(), "RED · MusicBrainz «$clean» · ${http.stats.format()} · sin resultados", http.stats)
             arr.map { it.jsonObject }
-        }.getOrNull() ?: return MbOutcome(null, "MB búsqueda «$clean»: respuesta inesperada.")
+        }.getOrNull() ?: return MbOutcome(null, "RED · MusicBrainz «$clean» · ${http.stats.format()} · JSON inesperado", http.stats)
 
-        if (candidates.isEmpty()) return MbOutcome(MbArtistInfo(), "MB búsqueda «$clean»: sin coincidencias.")
+        if (candidates.isEmpty()) {
+            return MbOutcome(MbArtistInfo(), "RED · MusicBrainz «$clean» · ${http.stats.format()} · sin coincidencias", http.stats)
+        }
         val bestScore = candidates.first()["score"]?.jsonPrimitive?.intOrNull ?: 0
         val top = candidates.filter { (it["score"]?.jsonPrimitive?.intOrNull ?: 0) >= 95 }
         if (top.isEmpty()) {
             return MbOutcome(
                 MbArtistInfo(ambiguous = false),
-                "MB búsqueda «$clean»: descartada (mejor score $bestScore < 95).",
+                "RED · MusicBrainz «$clean» · ${http.stats.format()} · descartado (score=$bestScore < 95)",
+                http.stats,
             )
         }
         if (top.size > 1) {
@@ -143,20 +151,21 @@ class MusicBrainzClient(private val contact: String) {
             if (tied.size > 1) {
                 return MbOutcome(
                     MbArtistInfo(ambiguous = true),
-                    "MB búsqueda «$clean»: descartada por empate (${tied.size} artistas con score $bestScore).",
+                    "RED · MusicBrainz «$clean» · ${http.stats.format()} · descartado por empate (${tied.size}× score=$bestScore)",
+                    http.stats,
                 )
             }
         }
         val best = top.first()
-        val mbid = best["id"]?.jsonPrimitive?.content ?: return MbOutcome(MbArtistInfo(), "MB búsqueda «$clean»: sin MBID.")
+        val mbid = best["id"]?.jsonPrimitive?.content ?: return MbOutcome(MbArtistInfo(), "RED · MusicBrainz «$clean» · sin MBID", http.stats)
         val detail = lookupArtistByMbid(mbid, clean)
         if (detail.data != null) {
-            val cText = detail.data.country ?: "sin país"
-            val gText = if (detail.data.genres.isEmpty()) "sin géneros" else "géneros: ${detail.data.genres.take(4).joinToString(", ")}"
-            return MbOutcome(detail.data, "MB búsqueda «$clean»: score $bestScore → país $cText, $gText.")
+            val combinedStats = detail.stats.copy(latencyMs = http.stats.latencyMs + detail.stats.latencyMs)
+            val rawStr = "score=$bestScore, country=${detail.data.country ?: "—"}, genres=${if (detail.data.genres.isEmpty()) "—" else detail.data.genres.take(4).joinToString("/")}"
+            return MbOutcome(detail.data, "RED · MusicBrainz «$clean» · ${combinedStats.format()} · raw=\"$rawStr\"", combinedStats)
         }
         val fallback = MbArtistInfo(mbid = mbid, country = extractCountry(best), genres = extractGenres(best))
-        return MbOutcome(fallback, "MB búsqueda «$clean»: score $bestScore → país ${fallback.country ?: "sin país"}.")
+        return MbOutcome(fallback, "RED · MusicBrainz «$clean» · ${http.stats.format()} · score=$bestScore, country=${fallback.country ?: "—"}", http.stats)
     }
 
     private fun extractCountry(obj: JsonObject): String? {
@@ -172,11 +181,16 @@ class MusicBrainzClient(private val contact: String) {
         return arr.mapNotNull { it.jsonObject["name"]?.jsonPrimitive?.content }.distinct()
     }
 
-    private data class HttpOutcome(val body: String?, val statusNote: String)
+    private data class HttpOutcome(val body: String?, val stats: HttpStats, val retryNote: String = "")
 
     private suspend fun getJson(url: String): HttpOutcome = withContext(Dispatchers.IO) {
         var backoffMs = 2000L
-        var lastNote = "sin respuesta"
+        var lastCode: Int? = null
+        var lastLatency = 0L
+        var timedOut = false
+        var retries = 0
+        val retryNotes = mutableListOf<String>()
+
         repeat(3) { attempt ->
             rateMutex.withLock {
                 val now = System.currentTimeMillis()
@@ -189,25 +203,35 @@ class MusicBrainzClient(private val contact: String) {
                 .header("User-Agent", userAgent)
                 .header("Accept", "application/json")
                 .build()
-            val (done, outcome) = runCatching {
+            val t0 = System.currentTimeMillis()
+            val pair: Pair<Boolean, String?> = try {
                 client.newCall(req).execute().use { resp ->
+                    lastLatency = System.currentTimeMillis() - t0
+                    lastCode = resp.code
+                    timedOut = false
                     when (resp.code) {
-                        200 -> true to HttpOutcome(resp.body?.string(), "HTTP 200")
-                        404 -> true to HttpOutcome(null, "no encontrado (HTTP 404)")
-                        429 -> false to HttpOutcome(null, "límite temporal (HTTP 429)")
-                        503 -> false to HttpOutcome(null, "servicio ocupado (HTTP 503)")
-                        else -> true to HttpOutcome(null, "HTTP ${resp.code}")
+                        200 -> true to resp.body?.string()
+                        404 -> true to null
+                        429, 503 -> false to null
+                        else -> true to null
                     }
                 }
-            }.getOrElse { e ->
-                true to HttpOutcome(null, "error de red (${e.javaClass.simpleName})")
+            } catch (e: Exception) {
+                lastLatency = System.currentTimeMillis() - t0
+                lastCode = null
+                timedOut = e is SocketTimeoutException
+                true to null
             }
-            lastNote = outcome.statusNote
-            if (done || attempt == 2) return@withContext outcome
+            if (pair.first || attempt == 2) {
+                val note = if (retryNotes.isEmpty()) "" else " (${retryNotes.joinToString("; ")})"
+                return@withContext HttpOutcome(pair.second, HttpStats(lastCode, lastLatency, retries, timedOut), note)
+            }
+            retries++
+            retryNotes += "HTTP $lastCode · reintento $retries/2 en ${backoffMs / 1000}s"
             delay(backoffMs)
             backoffMs *= 2
         }
-        HttpOutcome(null, lastNote)
+        HttpOutcome(null, HttpStats(lastCode, lastLatency, retries, timedOut))
     }
 
     companion object {

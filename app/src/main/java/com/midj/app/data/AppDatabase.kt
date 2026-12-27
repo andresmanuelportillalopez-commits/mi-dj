@@ -21,7 +21,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         ExclusionEntity::class,
         SavedListEntity::class,
     ],
-    version = 4,
+    version = 5,
     exportSchema = true,
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -30,6 +30,8 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun dj(): DjDao
 
     companion object {
+        const val SCHEMA_VERSION = 5
+
         val MIGRATION_1_2 = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL(
@@ -123,11 +125,6 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
-        /**
-         * Migración 3 → 4 sin pérdida de datos: conserva canciones, carátulas, exclusiones, listas
-         * y clasificaciones; añade caché de Wikidata en `artist_classification` y tabla `external_track_cache`
-         * (Deezer + iTunes).
-         */
         val MIGRATION_3_4 = object : Migration(3, 4) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE `artist_classification` ADD COLUMN `wdCountry` TEXT")
@@ -149,9 +146,21 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * Migración 4 → 5 sin pérdida de datos: conserva canciones, carátulas, clasificaciones,
+         * cachés de MusicBrainz/Deezer/iTunes/Wikidata, exclusiones y listas guardadas;
+         * añade `moodsJson` en `track_classification` y `moods` en `track_manual`.
+         */
+        val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `track_classification` ADD COLUMN `moodsJson` TEXT NOT NULL DEFAULT '[]'")
+                db.execSQL("ALTER TABLE `track_manual` ADD COLUMN `moods` TEXT NOT NULL DEFAULT ''")
+            }
+        }
+
         fun build(context: Context): AppDatabase =
             Room.databaseBuilder(context, AppDatabase::class.java, "midj.db")
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
                 .build()
     }
 }

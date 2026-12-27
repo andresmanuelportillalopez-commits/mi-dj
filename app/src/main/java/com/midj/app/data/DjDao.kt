@@ -13,6 +13,7 @@ interface DjDao {
         """SELECT t.*,
                   tc.genresJson AS genresJson,
                   tc.subgenresJson AS subgenresJson,
+                  tc.moodsJson AS moodsJson,
                   tc.language AS clsLanguage,
                   tc.languageSource AS clsLanguageSource,
                   tc.decade AS clsDecade,
