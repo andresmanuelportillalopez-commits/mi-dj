@@ -44,7 +44,7 @@ class MusicBrainzClient(private val contact: String) {
         val clean = isrc.trim().uppercase()
         if (clean.isEmpty()) return MbOutcome(null, "Sin ISRC en el archivo.")
         val url = "https://musicbrainz.org/ws/2/isrc/$clean".toHttpUrl().newBuilder()
-            .addQueryParameter("inc", "artist-credits+genres")
+            .addQueryParameter("inc", "artist-credits")
             .addQueryParameter("fmt", "json")
             .build()
         val http = getJson(url.toString())
