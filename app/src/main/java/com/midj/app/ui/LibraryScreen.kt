@@ -62,6 +62,7 @@ fun LibraryScreen(
     onOpenArtist: (Long) -> Unit,
     onOpenAlbum: (String, String?) -> Unit,
     onOpenTrackClassify: (Long) -> Unit,
+    onRequestExclude: (TrackEntity) -> Unit,
 ) {
     val folder by vm.folderUri.collectAsState()
     val scan by vm.scan.collectAsState()
@@ -138,7 +139,7 @@ fun LibraryScreen(
 
         when (tab) {
             0 -> TracksTab(tracks, playerState.queue.getOrNull(playerState.currentIndex)?.mediaId, vm,
-                onOpenTrackClassify = onOpenTrackClassify)
+                onOpenTrackClassify = onOpenTrackClassify, onRequestExclude = onRequestExclude)
             1 -> ArtistsTab(artists, onOpenArtist)
             2 -> AlbumsTab(albums, onOpenAlbum)
         }
@@ -191,6 +192,7 @@ private fun TracksTab(
     vm: MainViewModel,
     extraSubtitle: ((TrackEntity) -> String?)? = null,
     onOpenTrackClassify: ((Long) -> Unit)? = null,
+    onRequestExclude: ((TrackEntity) -> Unit)? = null,
 ) {
     if (tracks.isEmpty()) {
         Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
@@ -216,6 +218,8 @@ private fun TracksTab(
                 onPlayNext = { vm.player.playNext(t) },
                 onAddToQueue = { vm.player.addToQueue(t) },
                 onEditClassification = onOpenTrackClassify?.let { cb -> { cb(t.id) } },
+                onClassifyNow = { vm.classifySingleTrack(t.id) },
+                onExclude = onRequestExclude?.let { cb -> { cb(t) } },
             )
         }
     }
@@ -293,6 +297,7 @@ fun TrackListDetailScreen(
     onBack: () -> Unit,
     extraSubtitle: ((TrackEntity) -> String?)? = null,
     onOpenTrackClassify: ((Long) -> Unit)? = null,
+    onRequestExclude: ((TrackEntity) -> Unit)? = null,
 ) {
     val playerState by vm.player.state.collectAsState()
     val currentId = playerState.queue.getOrNull(playerState.currentIndex)?.mediaId
@@ -319,7 +324,7 @@ fun TrackListDetailScreen(
         },
     ) { pad ->
         Box(Modifier.fillMaxSize().padding(pad)) {
-            TracksTab(tracks, currentId, vm, extraSubtitle, onOpenTrackClassify)
+            TracksTab(tracks, currentId, vm, extraSubtitle, onOpenTrackClassify, onRequestExclude)
         }
     }
 }

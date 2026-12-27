@@ -1,6 +1,7 @@
 package com.midj.app
 
 import android.app.Application
+import com.midj.app.classify.AnalysisRunLog
 import com.midj.app.classify.ClassificationRepository
 import com.midj.app.data.AppDatabase
 import com.midj.app.data.SettingsRepository
@@ -13,5 +14,6 @@ class MiDjApp : Application() {
     val settings: SettingsRepository by lazy { SettingsRepository(this) }
     val scanner: LibraryScanner by lazy { LibraryScanner(this, db) }
     val classifier: ClassificationRepository by lazy { ClassificationRepository(db) }
+    val runLog: AnalysisRunLog by lazy { AnalysisRunLog(this) }
     val equalizer: EqualizerController by lazy { EqualizerController(settings) }
 }

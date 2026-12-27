@@ -2,6 +2,8 @@ package com.midj.app.ui
 
 import android.app.Application
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -13,14 +15,29 @@ import com.midj.app.data.AiSettings
 import com.midj.app.data.AlbumRow
 import com.midj.app.data.ArtistRow
 import com.midj.app.data.ArtistWithClassRow
+import com.midj.app.data.ExclusionEntity
+import com.midj.app.data.SavedListEntity
+import com.midj.app.data.SourcedJson
 import com.midj.app.data.TrackEntity
 import com.midj.app.data.TrackWithClass
 import com.midj.app.playback.PlayerConnection
 import com.midj.app.scan.ScanWorker
 import com.midj.core.TextNorm
+import com.midj.core.classify.DataSource
+import com.midj.core.filter.CommandParser
+import com.midj.core.filter.DjFilter
+import com.midj.core.filter.DjFilterCodec
+import com.midj.core.filter.ExclusionRule
+import com.midj.core.filter.ExclusionScope
+import com.midj.core.filter.ExclusionType
+import com.midj.core.filter.FilterEngine
+import com.midj.core.filter.FilterableTrack
+import com.midj.core.filter.OriginFilter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
@@ -28,6 +45,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.time.LocalDate
 
 data class ScanUi(
     val running: Boolean = false,
@@ -44,13 +62,21 @@ data class ClassifyUi(
     val message: String? = null,
 )
 
+data class UndoMessage(
+    val message: String,
+    val undoExclusionType: String? = null,
+    val undoExclusionValue: String? = null,
+)
+
 class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val midj = app as MiDjApp
     private val dao = midj.db.library()
     private val clsDao = midj.db.classification()
+    private val djDao = midj.db.dj()
 
     val player = PlayerConnection(app, viewModelScope)
     val equalizer = midj.equalizer
+    val runLogLines: StateFlow<List<String>> = midj.runLog.lines
 
     val folderUri: StateFlow<String?> = midj.settings.folderUri
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
@@ -58,6 +84,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val aiSettings: StateFlow<AiSettings> = midj.settings.ai
         .stateIn(viewModelScope, SharingStarted.Eagerly, AiSettings())
 
+    // ---------- Biblioteca ----------
     val query = MutableStateFlow("")
 
     private val allTracks: StateFlow<List<TrackEntity>> =
@@ -84,6 +111,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
+    // ---------- Clasificación & Por revisar ----------
     val trackCount: StateFlow<Int> = dao.trackCount().stateIn(viewModelScope, SharingStarted.Eagerly, 0)
     val classifiedCount: StateFlow<Int> = clsDao.classifiedCount().stateIn(viewModelScope, SharingStarted.Eagerly, 0)
     val reviewCount: StateFlow<Int> = clsDao.reviewTrackCount().stateIn(viewModelScope, SharingStarted.Eagerly, 0)
@@ -93,7 +121,84 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         clsDao.reviewArtists().stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     val backupStatus = MutableStateFlow<String?>(null)
+    val singleClassifyingTrackId = MutableStateFlow<Long?>(null)
 
+    private val _events = MutableSharedFlow<UndoMessage>(extraBufferCapacity = 8)
+    val events: SharedFlow<UndoMessage> = _events
+
+    // ---------- Fase 3: Mi DJ (órdenes sin conexión, chips, listas guardadas y exclusiones) ----------
+    val djQuery = MutableStateFlow("")
+    val djChips = MutableStateFlow(DjFilter())
+
+    val djEffectiveFilter: StateFlow<DjFilter> = combine(djQuery, djChips) { q, chips ->
+        CommandParser.parse(q).mergeWith(chips)
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, DjFilter())
+
+    val exclusions: StateFlow<List<ExclusionRule>> = djDao.exclusions()
+        .map { list ->
+            val today = todayIso()
+            list.mapNotNull { it.toRule() }.filter { it.isActiveOn(today) }
+        }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val savedLists: StateFlow<List<SavedListEntity>> = djDao.savedLists()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    private val allTracksWithClass: StateFlow<List<TrackWithClass>> =
+        djDao.allTracksWithClass().stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    private val artistLinksByTrack: StateFlow<Map<Long, Set<String>>> = djDao.allArtistLinksFlow()
+        .map { links ->
+            links.groupBy({ it.trackId }, { TextNorm.normalize(it.artistName) })
+                .mapValues { it.value.toSet() }
+        }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
+
+    val djFilteredTracks: StateFlow<List<TrackWithClass>> = combine(
+        allTracksWithClass,
+        artistLinksByTrack,
+        djEffectiveFilter,
+        exclusions,
+    ) { all, linksMap, filter, excl ->
+        val byId = all.associateBy { it.track.id }
+        val project = all.map { twc -> toFilterable(twc, linksMap[twc.track.id].orEmpty()) }
+        val matched = FilterEngine.filter(project, filter, excl, todayIso())
+        matched.mapNotNull { byId[it.trackId] }
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    init {
+        viewModelScope.launch(Dispatchers.IO) {
+            djDao.deleteExpiredToday(todayIso())
+        }
+    }
+
+    private fun toFilterable(twc: TrackWithClass, artistNorms: Set<String>): FilterableTrack {
+        val g = SourcedJson.decode(twc.genresJson)
+        val s = SourcedJson.decode(twc.subgenresJson)
+        val srcs = LinkedHashSet<DataSource>()
+        g.forEach { srcs += it.source }
+        s.forEach { srcs += it.source }
+        twc.clsCountrySource?.let { runCatching { srcs += DataSource.valueOf(it) } }
+        twc.clsLanguageSource?.let { runCatching { srcs += DataSource.valueOf(it) } }
+        twc.clsDecadeSource?.let { runCatching { srcs += DataSource.valueOf(it) } }
+        val allArtists = artistNorms.ifEmpty { setOf(TextNorm.normalize(twc.track.artistDisplay)) }
+        return FilterableTrack(
+            trackId = twc.track.id,
+            title = twc.track.title,
+            album = twc.track.album,
+            artistDisplay = twc.track.artistDisplay,
+            allArtistsNormalized = allArtists,
+            genres = g.map { it.value }.toSet(),
+            subgenres = s.map { it.value }.toSet(),
+            country = twc.clsCountry,
+            language = twc.clsLanguage,
+            decade = twc.clsDecade,
+            sources = srcs,
+            needsReview = twc.needsReview ?: !twc.track.decadeConfirmed,
+        )
+    }
+
+    // ---------- Workers ----------
     val scan: StateFlow<ScanUi> = WorkManager.getInstance(app)
         .getWorkInfosForUniqueWorkFlow(ScanWorker.NAME)
         .map { infos ->
@@ -143,8 +248,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun tracksOfAlbum(album: String, albumArtist: String?) = dao.tracksOfAlbum(album, albumArtist)
     suspend fun artistName(id: Long) = dao.artist(id)?.name ?: ""
     fun observeTrackWithClass(trackId: Long): Flow<TrackWithClass?> = clsDao.observeTrackWithClass(trackId)
+    fun trackWithClassSnapshot(trackId: Long): TrackWithClass? =
+        allTracksWithClass.value.firstOrNull { it.track.id == trackId }
 
-    /** Guarda la carpeta con permiso persistente de SOLO LECTURA e inicia el escaneo. */
     fun onFolderPicked(uri: Uri) {
         val ctx = getApplication<Application>()
         runCatching {
@@ -161,6 +267,131 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun startClassification(useNetwork: Boolean) = ClassifyWorker.start(getApplication(), useNetwork)
     fun cancelClassification() = ClassifyWorker.cancel(getApplication())
 
+    /** Mejora 1: clasifica únicamente UNA canción (Reglas + MusicBrainz + Gemini si Usar IA está activo). */
+    fun classifySingleTrack(trackId: Long) {
+        if (singleClassifyingTrackId.value != null) return
+        singleClassifyingTrackId.value = trackId
+        viewModelScope.launch {
+            val summary = withContext(Dispatchers.IO) {
+                midj.classifier.classifySingleTrack(
+                    trackId = trackId,
+                    settings = midj.settings,
+                    isOnline = isOnline(),
+                    runLog = midj.runLog,
+                )
+            }
+            singleClassifyingTrackId.value = null
+            _events.tryEmit(UndoMessage(summary))
+        }
+    }
+
+    // ---------- Chips de Mi DJ ----------
+    fun toggleGenreChip(id: String) = updateChips { f ->
+        f.copy(genres = if (id in f.genres) f.genres - id else f.genres + id)
+    }
+
+    fun toggleSubgenreChip(id: String) = updateChips { f ->
+        f.copy(subgenres = if (id in f.subgenres) f.subgenres - id else f.subgenres + id)
+    }
+
+    fun toggleCountryChip(code: String) = updateChips { f ->
+        f.copy(countries = if (code in f.countries) f.countries - code else f.countries + code)
+    }
+
+    fun toggleLanguageChip(code: String) = updateChips { f ->
+        f.copy(languages = if (code in f.languages) f.languages - code else f.languages + code)
+    }
+
+    fun toggleDecadeChip(dec: Int) = updateChips { f ->
+        f.copy(decades = if (dec in f.decades) f.decades - dec else f.decades + dec)
+    }
+
+    fun toggleOriginChip(origin: OriginFilter) = updateChips { f ->
+        f.copy(origins = if (origin in f.origins) f.origins - origin else f.origins + origin)
+    }
+
+    fun clearDjFilters() {
+        djQuery.value = ""
+        djChips.value = DjFilter()
+    }
+
+    private fun updateChips(fn: (DjFilter) -> DjFilter) {
+        djChips.value = fn(djChips.value)
+    }
+
+    // ---------- Listas guardadas ----------
+    fun saveCurrentDjList(name: String) {
+        val clean = name.trim()
+        if (clean.isEmpty()) return
+        val q = djQuery.value.trim()
+        val json = DjFilterCodec.encode(djChips.value)
+        viewModelScope.launch(Dispatchers.IO) {
+            djDao.insertSavedList(
+                SavedListEntity(
+                    name = clean,
+                    queryText = q,
+                    filterJson = json,
+                    createdAt = System.currentTimeMillis(),
+                )
+            )
+            _events.tryEmit(UndoMessage("Lista «$clean» guardada."))
+        }
+    }
+
+    fun loadSavedList(list: SavedListEntity) {
+        djQuery.value = list.queryText
+        djChips.value = DjFilterCodec.decode(list.filterJson)
+    }
+
+    fun deleteSavedList(id: Long) {
+        viewModelScope.launch(Dispatchers.IO) { djDao.deleteSavedList(id) }
+    }
+
+    // ---------- Exclusiones (por hoy / siempre + Deshacer) ----------
+    fun addExclusion(type: ExclusionType, rawValue: String, displayName: String, scope: ExclusionScope) {
+        val normalized = when (type) {
+            ExclusionType.TRACK, ExclusionType.GENRE -> rawValue.trim()
+            ExclusionType.ARTIST, ExclusionType.ALBUM -> TextNorm.normalize(rawValue)
+        }
+        if (normalized.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            djDao.upsertExclusion(
+                ExclusionEntity(
+                    type = type.name,
+                    value = normalized,
+                    displayName = displayName,
+                    scope = scope.name,
+                    activeDate = todayIso(),
+                    createdAt = System.currentTimeMillis(),
+                )
+            )
+            _events.tryEmit(
+                UndoMessage(
+                    message = "${type.label} «$displayName» excluido (${scope.label.lowercase()}).",
+                    undoExclusionType = type.name,
+                    undoExclusionValue = normalized,
+                )
+            )
+        }
+    }
+
+    fun undoExclusion(type: String, value: String) {
+        viewModelScope.launch(Dispatchers.IO) { djDao.deleteExclusionByKey(type, value) }
+    }
+
+    fun removeExclusion(id: Long) {
+        viewModelScope.launch(Dispatchers.IO) { djDao.deleteExclusion(id) }
+    }
+
+    fun clearAllExclusions() {
+        viewModelScope.launch(Dispatchers.IO) { djDao.clearAllExclusions() }
+    }
+
+    // ---------- Registro de análisis ----------
+    fun clearRunLog() = midj.runLog.clear()
+    fun runLogFullText(): String = midj.runLog.fullText()
+
+    // ---------- Ajustes IA y correcciones ----------
     fun setAiEnabled(enabled: Boolean) {
         viewModelScope.launch { midj.settings.setAiEnabled(enabled) }
     }
@@ -237,6 +468,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             backupStatus.value = msg
         }
     }
+
+    private fun isOnline(): Boolean {
+        val cm = getApplication<Application>().getSystemService(ConnectivityManager::class.java)
+        val caps = cm.getNetworkCapabilities(cm.activeNetwork ?: return false) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }
+
+    private fun todayIso(): String = LocalDate.now().toString()
 
     override fun onCleared() {
         player.release()

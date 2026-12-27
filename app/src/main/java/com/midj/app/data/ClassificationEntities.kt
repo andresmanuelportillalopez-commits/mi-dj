@@ -62,6 +62,8 @@ data class TrackClassificationEntity(
     val needsReview: Boolean,
     val isDifficult: Boolean,
     val updatedAt: Long,
+    /** Resumen ligero (3–5 líneas) del último análisis de esta canción. */
+    val analysisLog: String? = null,
 )
 
 /** País y caché de MusicBrainz por artista. */
@@ -121,6 +123,7 @@ data class TrackWithClass(
     val reviewReasons: String?,
     val needsReview: Boolean?,
     val isDifficult: Boolean?,
+    val analysisLog: String?,
     val mainArtistId: Long?,
 )
 

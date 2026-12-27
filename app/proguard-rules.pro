@@ -3,3 +3,4 @@
 -keepattributes SourceFile,LineNumberTable
 -keep class com.midj.app.data.** { *; }
 -keep class com.midj.core.classify.** { *; }
+-keep class com.midj.core.filter.** { *; }

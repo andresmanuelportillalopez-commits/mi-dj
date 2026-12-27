@@ -27,8 +27,11 @@ import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ClearAll
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.DoneAll
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Stop
@@ -36,6 +39,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -60,6 +64,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.midj.app.data.ArtistWithClassRow
@@ -78,6 +83,7 @@ private fun sourceLabel(raw: String?): String =
 fun ReviewScreen(
     vm: MainViewModel,
     onOpenTrack: (Long) -> Unit,
+    onOpenRunLog: () -> Unit,
 ) {
     val reviewTracks by vm.reviewTracks.collectAsState()
     val reviewArtists by vm.reviewArtists.collectAsState()
@@ -103,13 +109,16 @@ fun ReviewScreen(
                 }
             },
             actions = {
+                IconButton(onClick = onOpenRunLog, modifier = Modifier.size(52.dp)) {
+                    Icon(Icons.Filled.Description, "Registro de análisis")
+                }
                 if (tab == 0 && reviewTracks.isNotEmpty()) {
                     val allSelected = selectedTrackIds.size == reviewTracks.size
                     IconButton(
                         onClick = {
                             selectedTrackIds = if (allSelected) emptySet() else reviewTracks.map { it.track.id }.toSet()
                         },
-                        modifier = Modifier.size(56.dp),
+                        modifier = Modifier.size(52.dp),
                     ) {
                         Icon(
                             if (allSelected) Icons.Filled.ClearAll else Icons.Filled.DoneAll,
@@ -122,7 +131,7 @@ fun ReviewScreen(
                         onClick = {
                             selectedArtistIds = if (allSelected) emptySet() else reviewArtists.map { it.id }.toSet()
                         },
-                        modifier = Modifier.size(56.dp),
+                        modifier = Modifier.size(52.dp),
                     ) {
                         Icon(
                             if (allSelected) Icons.Filled.ClearAll else Icons.Filled.DoneAll,
@@ -485,6 +494,10 @@ fun TrackClassifyScreen(
             data.clsLanguageSource == DataSource.MANUAL.name ||
             data.clsDecadeSource == DataSource.MANUAL.name
 
+        val classifyingId by vm.singleClassifyingTrackId.collectAsState()
+        val isAnalyzing = classifyingId == data.track.id
+        var logExpanded by rememberSaveable(data.track.id) { mutableStateOf(false) }
+
         Column(
             Modifier.fillMaxSize().padding(pad).verticalScroll(rememberScrollState()).padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
@@ -509,6 +522,57 @@ fun TrackClassifyScreen(
                             "Por revisar: ${reasons.joinToString(" · ") { it.label }}",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.tertiary,
+                        )
+                    }
+                }
+            }
+
+            // Mejora 1: Clasificar únicamente esta canción (Reglas + MusicBrainz + Gemini si Usar IA está activo)
+            if (isAnalyzing) {
+                Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh)) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        CircularProgressIndicator(modifier = Modifier.size(28.dp), strokeWidth = 3.dp)
+                        Text("Analizando esta canción (Reglas + MusicBrainz + IA si está activa)…",
+                            style = MaterialTheme.typography.bodyMedium)
+                    }
+                }
+            } else {
+                BigButton(
+                    "Clasificar esta canción",
+                    Icons.Filled.AutoAwesome,
+                    onClick = { vm.classifySingleTrack(data.track.id) },
+                    modifier = Modifier.fillMaxWidth(),
+                    tonal = true,
+                )
+            }
+
+            // Mejora 2: Sección plegable «Último análisis» (3–5 líneas claras)
+            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)) {
+                Column(Modifier.fillMaxWidth()) {
+                    Row(
+                        Modifier.fillMaxWidth().clickable { logExpanded = !logExpanded }.padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("Último análisis", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                        Icon(
+                            if (logExpanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                            if (logExpanded) "Ocultar análisis" else "Ver análisis",
+                        )
+                    }
+                    if (logExpanded) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
+                        val logBody = data.analysisLog?.takeIf { it.isNotBlank() }
+                            ?: "Sin análisis registrado todavía. Pulsa «Clasificar esta canción» para ver el detalle."
+                        Text(
+                            logBody,
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(16.dp),
                         )
                     }
                 }

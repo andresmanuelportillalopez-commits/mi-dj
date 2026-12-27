@@ -16,7 +16,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Rule
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.BatteryChargingFull
+import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Key
@@ -50,6 +52,8 @@ fun SettingsScreen(
     onPickFolder: () -> Unit,
     onExportCorrections: () -> Unit,
     onImportCorrections: () -> Unit,
+    onOpenRunLog: () -> Unit,
+    onOpenExclusions: () -> Unit,
 ) {
     val context = LocalContext.current
     val folder by vm.folderUri.collectAsState()
@@ -149,6 +153,20 @@ fun SettingsScreen(
                         tonal = true,
                     )
                 }
+                BigButton(
+                    "Registro de la última corrida",
+                    Icons.Filled.Description,
+                    onClick = onOpenRunLog,
+                    modifier = Modifier.fillMaxWidth(),
+                    tonal = true,
+                )
+                BigButton(
+                    "Gestionar exclusiones",
+                    Icons.Filled.Block,
+                    onClick = onOpenExclusions,
+                    modifier = Modifier.fillMaxWidth(),
+                    tonal = true,
+                )
             }
 
             SectionCard("Inteligencia Artificial (Gemini — opcional)") {

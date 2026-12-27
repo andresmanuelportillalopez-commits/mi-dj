@@ -73,6 +73,8 @@ fun TrackRow(
     highlighted: Boolean = false,
     extraSubtitle: String? = null,
     onEditClassification: (() -> Unit)? = null,
+    onClassifyNow: (() -> Unit)? = null,
+    onExclude: (() -> Unit)? = null,
 ) {
     var menu by remember { mutableStateOf(false) }
     Row(
@@ -110,6 +112,18 @@ fun TrackRow(
                     DropdownMenuItem(
                         text = { Text("Clasificación y origen") },
                         onClick = { menu = false; onEditClassification() },
+                    )
+                }
+                if (onClassifyNow != null) {
+                    DropdownMenuItem(
+                        text = { Text("Clasificar esta canción") },
+                        onClick = { menu = false; onClassifyNow() },
+                    )
+                }
+                if (onExclude != null) {
+                    DropdownMenuItem(
+                        text = { Text("Excluir…") },
+                        onClick = { menu = false; onExclude() },
                     )
                 }
             }

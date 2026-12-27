@@ -26,6 +26,7 @@ interface ClassificationDao {
                   tc.reviewReasons AS reviewReasons,
                   tc.needsReview AS needsReview,
                   tc.isDifficult AS isDifficult,
+                  tc.analysisLog AS analysisLog,
                   (SELECT ta.artistId FROM track_artist ta WHERE ta.trackId = t.id
                    ORDER BY CASE WHEN ta.role = 'MAIN' THEN 0 ELSE 1 END, ta.artistId LIMIT 1) AS mainArtistId
            FROM track t
@@ -61,6 +62,7 @@ interface ClassificationDao {
                   tc.reviewReasons AS reviewReasons,
                   tc.needsReview AS needsReview,
                   tc.isDifficult AS isDifficult,
+                  tc.analysisLog AS analysisLog,
                   (SELECT ta.artistId FROM track_artist ta WHERE ta.trackId = t.id
                    ORDER BY CASE WHEN ta.role = 'MAIN' THEN 0 ELSE 1 END, ta.artistId LIMIT 1) AS mainArtistId
            FROM track t
@@ -68,6 +70,12 @@ interface ClassificationDao {
            WHERE t.id = :trackId"""
     )
     fun observeTrackWithClass(trackId: Long): Flow<TrackWithClass?>
+
+    @Query("SELECT * FROM track_classification WHERE trackId = :trackId")
+    suspend fun trackClass(trackId: Long): TrackClassificationEntity?
+
+    @Query("SELECT * FROM track_classification")
+    suspend fun allTrackClasses(): List<TrackClassificationEntity>
 
     @Query(
         """SELECT a.id AS id, a.name AS name, COUNT(DISTINCT ta.trackId) AS trackCount,

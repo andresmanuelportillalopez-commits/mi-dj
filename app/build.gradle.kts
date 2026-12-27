@@ -49,7 +49,7 @@ android {
                 isCi && gradle.startParameter.taskNames.any { it.contains("release", ignoreCase = true) } -> throw GradleException(
                     "Faltan los Secrets de firma (KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD)."
                 )
-                // Solo para compilar en local: firma de depuración.
+                // Solo para compilar en local o al ejecutar pruebas sin tareas release.
                 else -> signingConfigs.getByName("debug")
             }
         }

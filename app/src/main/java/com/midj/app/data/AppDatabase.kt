@@ -17,13 +17,16 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         MbTrackCacheEntity::class,
         TrackManualEntity::class,
         ArtistManualEntity::class,
+        ExclusionEntity::class,
+        SavedListEntity::class,
     ],
-    version = 2,
+    version = 3,
     exportSchema = true,
 )
 abstract class AppDatabase : RoomDatabase() {
     abstract fun library(): LibraryDao
     abstract fun classification(): ClassificationDao
+    abstract fun dj(): DjDao
 
     companion object {
         /**
@@ -96,9 +99,40 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * Migración 2 → 3 sin pérdida de datos: conserva canciones, carátulas, clasificaciones y
+         * correcciones manuales; añade `analysisLog`, `exclusion` y `saved_list`.
+         */
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `track_classification` ADD COLUMN `analysisLog` TEXT")
+                db.execSQL(
+                    """CREATE TABLE IF NOT EXISTS `exclusion` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `type` TEXT NOT NULL,
+                        `value` TEXT NOT NULL,
+                        `displayName` TEXT NOT NULL,
+                        `scope` TEXT NOT NULL,
+                        `activeDate` TEXT NOT NULL,
+                        `createdAt` INTEGER NOT NULL
+                    )"""
+                )
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_exclusion_type_value` ON `exclusion` (`type`, `value`)")
+                db.execSQL(
+                    """CREATE TABLE IF NOT EXISTS `saved_list` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `name` TEXT NOT NULL,
+                        `queryText` TEXT NOT NULL,
+                        `filterJson` TEXT NOT NULL,
+                        `createdAt` INTEGER NOT NULL
+                    )"""
+                )
+            }
+        }
+
         fun build(context: Context): AppDatabase =
             Room.databaseBuilder(context, AppDatabase::class.java, "midj.db")
-                .addMigrations(MIGRATION_1_2)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                 .build()
     }
 }
