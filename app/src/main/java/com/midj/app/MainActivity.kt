@@ -14,8 +14,11 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Checklist
 import androidx.compose.material.icons.filled.LibraryMusic
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -43,7 +46,9 @@ import com.midj.app.ui.MainViewModel
 import com.midj.app.ui.MiniPlayer
 import com.midj.app.ui.PlayerScreen
 import com.midj.app.ui.QueueScreen
+import com.midj.app.ui.ReviewScreen
 import com.midj.app.ui.SettingsScreen
+import com.midj.app.ui.TrackClassifyScreen
 import com.midj.app.ui.TrackListDetailScreen
 import com.midj.app.ui.theme.MiDjTheme
 
@@ -65,6 +70,7 @@ private fun MiDjRoot(vm: MainViewModel = viewModel()) {
     val backStack by nav.currentBackStackEntryAsState()
     val route = backStack?.destination?.route ?: "library"
     val playerState by vm.player.state.collectAsState()
+    val reviewCount by vm.reviewCount.collectAsState()
     val context = androidx.compose.ui.platform.LocalContext.current
 
     val notifPerm = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
@@ -80,8 +86,16 @@ private fun MiDjRoot(vm: MainViewModel = viewModel()) {
         if (uri != null) vm.onFolderPicked(uri)
     }
 
-    val showChrome = route == "library" || route == "settings" ||
-        route.startsWith("artist/") || route.startsWith("album") || route == "date_review"
+    val exportCorrections = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json")
+    ) { uri -> if (uri != null) vm.exportCorrectionsTo(uri) }
+
+    val importCorrections = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri -> if (uri != null) vm.importCorrectionsFrom(uri) }
+
+    val showChrome = route == "library" || route == "review" || route == "settings" ||
+        route.startsWith("artist/") || route.startsWith("album")
 
     Scaffold(
         bottomBar = {
@@ -95,7 +109,7 @@ private fun MiDjRoot(vm: MainViewModel = viewModel()) {
                     )
                     NavigationBar {
                         NavigationBarItem(
-                            selected = route != "settings",
+                            selected = route != "review" && route != "settings",
                             onClick = {
                                 nav.navigate("library") {
                                     popUpTo("library") { inclusive = false }
@@ -104,6 +118,25 @@ private fun MiDjRoot(vm: MainViewModel = viewModel()) {
                             },
                             icon = { Icon(Icons.Filled.LibraryMusic, null) },
                             label = { Text("Biblioteca") },
+                        )
+                        NavigationBarItem(
+                            selected = route == "review",
+                            onClick = {
+                                nav.navigate("review") {
+                                    popUpTo("library") { inclusive = false }
+                                    launchSingleTop = true
+                                }
+                            },
+                            icon = {
+                                BadgedBox(badge = {
+                                    if (reviewCount > 0) {
+                                        Badge { Text(if (reviewCount > 999) "999+" else "$reviewCount") }
+                                    }
+                                }) {
+                                    Icon(Icons.Filled.Checklist, null)
+                                }
+                            },
+                            label = { Text("Por revisar") },
                         )
                         NavigationBarItem(
                             selected = route == "settings",
@@ -132,6 +165,21 @@ private fun MiDjRoot(vm: MainViewModel = viewModel()) {
                         val aa = Uri.encode(artist ?: "")
                         nav.navigate("album?a=$a&aa=$aa")
                     },
+                    onOpenTrackClassify = { id -> nav.navigate("track_classify/$id") },
+                )
+            }
+            composable("review") {
+                ReviewScreen(
+                    vm = vm,
+                    onOpenTrack = { id -> nav.navigate("track_classify/$id") },
+                )
+            }
+            composable("track_classify/{id}", arguments = listOf(navArgument("id") { type = NavType.LongType })) { entry ->
+                val id = entry.arguments!!.getLong("id")
+                TrackClassifyScreen(
+                    trackId = id,
+                    vm = vm,
+                    onBack = { nav.popBackStack() },
                 )
             }
             composable("artist/{id}", arguments = listOf(navArgument("id") { type = NavType.LongType })) { entry ->
@@ -145,6 +193,7 @@ private fun MiDjRoot(vm: MainViewModel = viewModel()) {
                     tracks = tracks,
                     vm = vm,
                     onBack = { nav.popBackStack() },
+                    onOpenTrackClassify = { tid -> nav.navigate("track_classify/$tid") },
                 )
             }
             composable(
@@ -163,27 +212,15 @@ private fun MiDjRoot(vm: MainViewModel = viewModel()) {
                     tracks = tracks,
                     vm = vm,
                     onBack = { nav.popBackStack() },
-                )
-            }
-            composable("date_review") {
-                val tracks by vm.decadeReviewTracks.collectAsState(emptyList())
-                TrackListDetailScreen(
-                    title = "Fechas por revisar",
-                    subtitle = "${tracks.size} canciones (reedición, recopilación o sin DATE)",
-                    tracks = tracks,
-                    vm = vm,
-                    onBack = { nav.popBackStack() },
-                    extraSubtitle = { t ->
-                        listOfNotNull(t.date?.let { "DATE: $it" }, t.decadeReview).joinToString(" · ")
-                            .ifEmpty { null }
-                    },
+                    onOpenTrackClassify = { tid -> nav.navigate("track_classify/$tid") },
                 )
             }
             composable("settings") {
                 SettingsScreen(
                     vm = vm,
                     onPickFolder = { pickFolder.launch(null) },
-                    onOpenDateReview = { nav.navigate("date_review") },
+                    onExportCorrections = { exportCorrections.launch("midj-correcciones.json") },
+                    onImportCorrections = { importCorrections.launch(arrayOf("application/json", "*/*")) },
                 )
             }
             composable("player") {

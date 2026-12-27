@@ -61,6 +61,7 @@ fun LibraryScreen(
     onPickFolder: () -> Unit,
     onOpenArtist: (Long) -> Unit,
     onOpenAlbum: (String, String?) -> Unit,
+    onOpenTrackClassify: (Long) -> Unit,
 ) {
     val folder by vm.folderUri.collectAsState()
     val scan by vm.scan.collectAsState()
@@ -136,7 +137,8 @@ fun LibraryScreen(
         }
 
         when (tab) {
-            0 -> TracksTab(tracks, playerState.queue.getOrNull(playerState.currentIndex)?.mediaId, vm)
+            0 -> TracksTab(tracks, playerState.queue.getOrNull(playerState.currentIndex)?.mediaId, vm,
+                onOpenTrackClassify = onOpenTrackClassify)
             1 -> ArtistsTab(artists, onOpenArtist)
             2 -> AlbumsTab(albums, onOpenAlbum)
         }
@@ -188,6 +190,7 @@ private fun TracksTab(
     currentId: String?,
     vm: MainViewModel,
     extraSubtitle: ((TrackEntity) -> String?)? = null,
+    onOpenTrackClassify: ((Long) -> Unit)? = null,
 ) {
     if (tracks.isEmpty()) {
         Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
@@ -212,6 +215,7 @@ private fun TracksTab(
                 onClick = { vm.player.play(tracks, index) },
                 onPlayNext = { vm.player.playNext(t) },
                 onAddToQueue = { vm.player.addToQueue(t) },
+                onEditClassification = onOpenTrackClassify?.let { cb -> { cb(t.id) } },
             )
         }
     }
@@ -288,6 +292,7 @@ fun TrackListDetailScreen(
     vm: MainViewModel,
     onBack: () -> Unit,
     extraSubtitle: ((TrackEntity) -> String?)? = null,
+    onOpenTrackClassify: ((Long) -> Unit)? = null,
 ) {
     val playerState by vm.player.state.collectAsState()
     val currentId = playerState.queue.getOrNull(playerState.currentIndex)?.mediaId
@@ -314,7 +319,7 @@ fun TrackListDetailScreen(
         },
     ) { pad ->
         Box(Modifier.fillMaxSize().padding(pad)) {
-            TracksTab(tracks, currentId, vm, extraSubtitle)
+            TracksTab(tracks, currentId, vm, extraSubtitle, onOpenTrackClassify)
         }
     }
 }

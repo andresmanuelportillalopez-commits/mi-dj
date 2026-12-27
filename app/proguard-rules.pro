@@ -2,3 +2,4 @@
 # Mantener nombres de entidades para depuración de errores en registros.
 -keepattributes SourceFile,LineNumberTable
 -keep class com.midj.app.data.** { *; }
+-keep class com.midj.core.classify.** { *; }

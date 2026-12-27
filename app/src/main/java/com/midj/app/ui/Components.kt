@@ -72,6 +72,7 @@ fun TrackRow(
     onAddToQueue: () -> Unit,
     highlighted: Boolean = false,
     extraSubtitle: String? = null,
+    onEditClassification: (() -> Unit)? = null,
 ) {
     var menu by remember { mutableStateOf(false) }
     Row(
@@ -105,6 +106,12 @@ fun TrackRow(
             DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                 DropdownMenuItem(text = { Text("Reproducir a continuación") }, onClick = { menu = false; onPlayNext() })
                 DropdownMenuItem(text = { Text("Añadir a la cola") }, onClick = { menu = false; onAddToQueue() })
+                if (onEditClassification != null) {
+                    DropdownMenuItem(
+                        text = { Text("Clasificación y origen") },
+                        onClick = { menu = false; onEditClassification() },
+                    )
+                }
             }
         }
     }

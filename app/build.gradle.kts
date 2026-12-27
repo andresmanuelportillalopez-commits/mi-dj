@@ -2,6 +2,7 @@ plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.compose)
+    alias(libs.plugins.kotlin.serialization)
     alias(libs.plugins.ksp)
 }
 
@@ -13,6 +14,7 @@ val ksAlias: String? = System.getenv("MIDJ_KEY_ALIAS")
 val ksKeyPass: String? = System.getenv("MIDJ_KEY_PASSWORD")
 val hasReleaseKey = !ksFile.isNullOrBlank() && file(ksFile).exists() &&
     !ksPass.isNullOrBlank() && !ksAlias.isNullOrBlank()
+val isCi = System.getenv("CI") == "true"
 
 android {
     namespace = "com.midj.app"
@@ -42,10 +44,13 @@ android {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            // Solo configurar firma de publicación cuando existe una clave.
-            // La validación obligatoria de Secrets se realiza en GitHub Actions.
-            if (hasReleaseKey) {
-                signingConfig = signingConfigs.getByName("release")
+            signingConfig = when {
+                hasReleaseKey -> signingConfigs.getByName("release")
+                isCi -> throw GradleException(
+                    "Faltan los Secrets de firma (KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD)."
+                )
+                // Solo para compilar en local: firma de depuración.
+                else -> signingConfigs.getByName("debug")
             }
         }
     }
@@ -95,6 +100,8 @@ dependencies {
     implementation(libs.work.runtime)
     implementation(libs.datastore.preferences)
     implementation(libs.coil.compose)
+    implementation(libs.okhttp)
+    implementation(libs.kotlinx.serialization.json)
 
     testImplementation(libs.junit)
 }

@@ -4,17 +4,101 @@ import android.content.Context
 import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
-    entities = [TrackEntity::class, ArtistEntity::class, TrackArtistEntity::class],
-    version = 1,
+    entities = [
+        TrackEntity::class,
+        ArtistEntity::class,
+        TrackArtistEntity::class,
+        TrackClassificationEntity::class,
+        ArtistClassificationEntity::class,
+        MbTrackCacheEntity::class,
+        TrackManualEntity::class,
+        ArtistManualEntity::class,
+    ],
+    version = 2,
     exportSchema = true,
 )
 abstract class AppDatabase : RoomDatabase() {
     abstract fun library(): LibraryDao
+    abstract fun classification(): ClassificationDao
 
     companion object {
+        /**
+         * Migración 1 → 2 sin pérdida de datos: conserva intactas las canciones ya escaneadas
+         * y añade las tablas de clasificación, caché de MusicBrainz y correcciones manuales.
+         */
+        val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """CREATE TABLE IF NOT EXISTS `track_classification` (
+                        `trackId` INTEGER NOT NULL,
+                        `genresJson` TEXT NOT NULL,
+                        `subgenresJson` TEXT NOT NULL,
+                        `language` TEXT,
+                        `languageSource` TEXT,
+                        `decade` INTEGER,
+                        `decadeSource` TEXT,
+                        `country` TEXT,
+                        `countrySource` TEXT,
+                        `reviewReasons` TEXT NOT NULL,
+                        `needsReview` INTEGER NOT NULL,
+                        `isDifficult` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`trackId`)
+                    )"""
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_track_classification_needsReview` ON `track_classification` (`needsReview`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_track_classification_isDifficult` ON `track_classification` (`isDifficult`)")
+
+                db.execSQL(
+                    """CREATE TABLE IF NOT EXISTS `artist_classification` (
+                        `artistId` INTEGER NOT NULL,
+                        `mbid` TEXT,
+                        `country` TEXT,
+                        `countrySource` TEXT,
+                        `mbGenres` TEXT NOT NULL,
+                        `mbAmbiguous` INTEGER NOT NULL,
+                        `mbQueriedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`artistId`)
+                    )"""
+                )
+                db.execSQL(
+                    """CREATE TABLE IF NOT EXISTS `mb_track_cache` (
+                        `trackId` INTEGER NOT NULL,
+                        `recordingGenres` TEXT NOT NULL,
+                        `mainArtistMbid` TEXT,
+                        `queriedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`trackId`)
+                    )"""
+                )
+                db.execSQL(
+                    """CREATE TABLE IF NOT EXISTS `track_manual` (
+                        `trackId` INTEGER NOT NULL,
+                        `genres` TEXT NOT NULL,
+                        `subgenres` TEXT NOT NULL,
+                        `language` TEXT,
+                        `decade` INTEGER,
+                        `updatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`trackId`)
+                    )"""
+                )
+                db.execSQL(
+                    """CREATE TABLE IF NOT EXISTS `artist_manual` (
+                        `artistId` INTEGER NOT NULL,
+                        `country` TEXT,
+                        `updatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`artistId`)
+                    )"""
+                )
+            }
+        }
+
         fun build(context: Context): AppDatabase =
-            Room.databaseBuilder(context, AppDatabase::class.java, "midj.db").build()
+            Room.databaseBuilder(context, AppDatabase::class.java, "midj.db")
+                .addMigrations(MIGRATION_1_2)
+                .build()
     }
 }

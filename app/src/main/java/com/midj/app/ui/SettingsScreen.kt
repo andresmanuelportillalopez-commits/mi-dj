@@ -6,27 +6,41 @@ import android.os.PowerManager
 import android.provider.Settings
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Rule
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.BatteryChargingFull
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material.icons.filled.Save
+import androidx.compose.material.icons.filled.Upload
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -34,13 +48,23 @@ import androidx.compose.ui.unit.dp
 fun SettingsScreen(
     vm: MainViewModel,
     onPickFolder: () -> Unit,
-    onOpenDateReview: () -> Unit,
+    onExportCorrections: () -> Unit,
+    onImportCorrections: () -> Unit,
 ) {
     val context = LocalContext.current
     val folder by vm.folderUri.collectAsState()
     val scan by vm.scan.collectAsState()
+    val classify by vm.classify.collectAsState()
     val count by vm.trackCount.collectAsState()
-    val reviewCount by vm.decadeReviewCount.collectAsState()
+    val classifiedCount by vm.classifiedCount.collectAsState()
+    val reviewCount by vm.reviewCount.collectAsState()
+    val ai by vm.aiSettings.collectAsState()
+    val backupMsg by vm.backupStatus.collectAsState()
+
+    var apiKeyDraft by remember { mutableStateOf("") }
+    var modelDraft by remember(ai.model) { mutableStateOf(ai.model) }
+    var mbContactDraft by remember(ai.mbContact) { mutableStateOf(ai.mbContact) }
+
     val pm = context.getSystemService(PowerManager::class.java)
     val ignoringBattery = pm.isIgnoringBatteryOptimizations(context.packageName)
 
@@ -78,15 +102,144 @@ fun SettingsScreen(
                 }
             }
 
-            SectionCard("Fechas por revisar") {
+            SectionCard("Clasificación automática") {
                 Text(
-                    "$reviewCount canciones sin fecha válida o con indicios de reedición/recopilación.",
+                    "Clasificadas: $classifiedCount de $count · Por revisar: $reviewCount",
+                    style = MaterialTheme.typography.bodyLarge,
+                )
+                Text(
+                    "Primero aplica correcciones manuales, etiquetas y MusicBrainz (1 consulta/s). La IA solo se usa en canciones difíciles si la activas abajo.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                if (reviewCount > 0) {
-                    BigButton("Ver lista ($reviewCount)", Icons.Filled.Warning, onClick = onOpenDateReview,
-                        modifier = Modifier.fillMaxWidth(), tonal = true)
+                if (classify.running) {
+                    ClassifyProgressCard(classify, onCancel = vm::cancelClassification)
+                } else {
+                    if (classify.message != null) {
+                        Text(classify.message!!, style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.primary)
+                    }
+                    BigButton(
+                        "Clasificar ahora (MusicBrainz + reglas)",
+                        Icons.Filled.AutoAwesome,
+                        onClick = { vm.startClassification(useNetwork = true) },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    BigButton(
+                        "Solo reglas locales (sin internet)",
+                        Icons.AutoMirrored.Filled.Rule,
+                        onClick = { vm.startClassification(useNetwork = false) },
+                        modifier = Modifier.fillMaxWidth(),
+                        tonal = true,
+                    )
+                }
+                OutlinedTextField(
+                    value = mbContactDraft,
+                    onValueChange = { mbContactDraft = it },
+                    label = { Text("Contacto User-Agent de MusicBrainz") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (mbContactDraft.trim() != ai.mbContact) {
+                    BigButton(
+                        "Guardar contacto MusicBrainz",
+                        Icons.Filled.Save,
+                        onClick = { vm.saveMbContact(mbContactDraft) },
+                        modifier = Modifier.fillMaxWidth(),
+                        tonal = true,
+                    )
+                }
+            }
+
+            SectionCard("Inteligencia Artificial (Gemini — opcional)") {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Usar IA en canciones difíciles", style = MaterialTheme.typography.bodyLarge)
+                        Text(
+                            "Requiere clave guardada e internet. Sin ella, la app funciona completa por reglas.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(checked = ai.enabled, onCheckedChange = vm::setAiEnabled)
+                }
+
+                Text(
+                    if (ai.hasApiKey) "Clave API guardada y cifrada (Android Keystore)."
+                    else "No hay clave API guardada.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = if (ai.hasApiKey) MaterialTheme.colorScheme.primary
+                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+
+                OutlinedTextField(
+                    value = apiKeyDraft,
+                    onValueChange = { apiKeyDraft = it },
+                    label = { Text(if (ai.hasApiKey) "Reemplazar clave API de Gemini" else "Clave API de Gemini") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    BigButton(
+                        "Guardar clave",
+                        Icons.Filled.Key,
+                        onClick = {
+                            if (apiKeyDraft.isNotBlank()) {
+                                vm.saveGeminiApiKey(apiKeyDraft)
+                                apiKeyDraft = ""
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (ai.hasApiKey) {
+                        BigButton(
+                            "Borrar",
+                            Icons.Filled.Delete,
+                            onClick = vm::clearGeminiApiKey,
+                            modifier = Modifier.weight(0.65f),
+                            tonal = true,
+                        )
+                    }
+                }
+
+                OutlinedTextField(
+                    value = modelDraft,
+                    onValueChange = { modelDraft = it },
+                    label = { Text("Modelo de Gemini") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (modelDraft.trim() != ai.model) {
+                    BigButton(
+                        "Guardar modelo",
+                        Icons.Filled.Save,
+                        onClick = { vm.saveGeminiModel(modelDraft) },
+                        modifier = Modifier.fillMaxWidth(),
+                        tonal = true,
+                    )
+                }
+            }
+
+            SectionCard("Correcciones manuales (respaldo)") {
+                Text(
+                    "Exporta o importa tus correcciones de géneros, países, idiomas y décadas en un archivo JSON (nunca incluye tu clave API).",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (backupMsg != null) {
+                    Text(backupMsg!!, style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.primary)
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    BigButton("Exportar", Icons.Filled.Upload, onClick = onExportCorrections,
+                        modifier = Modifier.weight(1f), tonal = true)
+                    BigButton("Importar", Icons.Filled.Download, onClick = onImportCorrections,
+                        modifier = Modifier.weight(1f), tonal = true)
                 }
             }
 

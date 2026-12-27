@@ -29,6 +29,7 @@ class ScanWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
                 setProgress(workDataOf(KEY_DONE to done, KEY_TOTAL to total))
                 if (done % 50 == 0 || done == total) runCatching { setForeground(foregroundInfo(done, total)) }
             }
+            app.classifier.recomputeRulesOnly(null)
             Result.success(workDataOf(KEY_CHANGED to changed, KEY_REMOVED to removed))
         } catch (e: SecurityException) {
             Result.failure(workDataOf(KEY_ERROR to "Sin permiso para la carpeta. Vuelve a elegirla."))
