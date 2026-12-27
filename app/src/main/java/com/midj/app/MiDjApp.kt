@@ -1,0 +1,15 @@
+package com.midj.app
+
+import android.app.Application
+import com.midj.app.data.AppDatabase
+import com.midj.app.data.SettingsRepository
+import com.midj.app.playback.EqualizerController
+import com.midj.app.scan.LibraryScanner
+
+/** Contenedor simple de dependencias (sin frameworks de inyección). */
+class MiDjApp : Application() {
+    val db: AppDatabase by lazy { AppDatabase.build(this) }
+    val settings: SettingsRepository by lazy { SettingsRepository(this) }
+    val scanner: LibraryScanner by lazy { LibraryScanner(this, db) }
+    val equalizer: EqualizerController by lazy { EqualizerController(settings) }
+}
