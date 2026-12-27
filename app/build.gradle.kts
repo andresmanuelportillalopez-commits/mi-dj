@@ -46,7 +46,7 @@ android {
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             signingConfig = when {
                 hasReleaseKey -> signingConfigs.getByName("release")
-                isCi -> throw GradleException(
+                isCi && gradle.startParameter.taskNames.any { it.contains("release", ignoreCase = true) } -> throw GradleException(
                     "Faltan los Secrets de firma (KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD)."
                 )
                 // Solo para compilar en local: firma de depuración.
