@@ -63,11 +63,14 @@ object Countries {
             put(TextNorm.normalize(c.name), c.code)
             put(c.code.lowercase(), c.code)
         }
-        put("usa", "US"); put("united states", "US"); put("eeuu", "US"); put("ee.uu.", "US")
-        put("uk", "GB"); put("united kingdom", "GB"); put("england", "GB"); put("inglaterra", "GB")
-        put("spain", "ES"); put("brazil", "BR"); put("dominican republic", "DO")
+        put("usa", "US"); put("united states", "US"); put("eeuu", "US"); put("ee.uu.", "US"); put("ee uu", "US")
+        put("uk", "GB"); put("united kingdom", "GB"); put("england", "GB"); put("inglaterra", "GB"); put("escocia", "GB")
+        put("spain", "ES"); put("brazil", "BR"); put("dominican republic", "DO"); put("rep dominicana", "DO"); put("rep. dominicana", "DO")
         put("puerto rico", "PR"); put("germany", "DE"); put("france", "FR"); put("italy", "IT")
-        put("japan", "JP"); put("south korea", "KR"); put("korea", "KR")
+        put("japan", "JP"); put("south korea", "KR"); put("korea", "KR"); put("corea", "KR")
+        put("sweden", "SE"); put("norway", "NO"); put("finland", "FI"); put("denmark", "DK")
+        put("russia", "RU"); put("poland", "PL"); put("ukraine", "UA"); put("netherlands", "NL"); put("holanda", "NL")
+        put("switzerland", "CH"); put("belgium", "BE"); put("ireland", "IE"); put("new zealand", "NZ"); put("nueva zelanda", "NZ")
     }
 
     fun name(code: String?): String? = code?.uppercase()?.let { byCode[it]?.name ?: it }

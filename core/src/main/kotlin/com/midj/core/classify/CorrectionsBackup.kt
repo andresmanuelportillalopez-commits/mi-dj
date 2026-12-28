@@ -34,6 +34,7 @@ data class TrackCorrectionItem(
     val language: String? = null,
     val decade: Int? = null,
     val moods: List<String> = emptyList(),
+    val country: String? = null,
 )
 
 object CorrectionsCodec {

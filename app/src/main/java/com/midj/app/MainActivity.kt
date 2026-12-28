@@ -50,6 +50,8 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.midj.app.data.TrackEntity
+import com.midj.app.ui.BulkExportScreen
+import com.midj.app.ui.BulkImportScreen
 import com.midj.app.ui.DjScreen
 import com.midj.app.ui.EqualizerScreen
 import com.midj.app.ui.ExcludeTrackDialog
@@ -126,6 +128,14 @@ private fun MiDjRoot(vm: MainViewModel = viewModel()) {
     val importCorrections = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri -> if (uri != null) vm.importCorrectionsFrom(uri) }
+
+    val saveBulkExportTxt = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("text/plain")
+    ) { uri -> if (uri != null) vm.saveBulkExportTxtTo(uri) }
+
+    val loadBulkImportTxt = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri -> if (uri != null) vm.loadBulkImportTxtFrom(uri) }
 
     val voiceLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -293,8 +303,24 @@ private fun MiDjRoot(vm: MainViewModel = viewModel()) {
                     onPickFolder = { pickFolder.launch(null) },
                     onExportCorrections = { exportCorrections.launch("midj-correcciones.json") },
                     onImportCorrections = { importCorrections.launch(arrayOf("application/json", "*/*")) },
+                    onOpenBulkExport = { nav.navigate("bulk_export") },
+                    onOpenBulkImport = { nav.navigate("bulk_import") },
                     onOpenRunLog = { nav.navigate("run_log") },
                     onOpenExclusions = { nav.navigate("exclusions") },
+                )
+            }
+            composable("bulk_export") {
+                BulkExportScreen(
+                    vm = vm,
+                    onSaveTxt = { saveBulkExportTxt.launch("midj-artistas-ia.txt") },
+                    onBack = { nav.popBackStack() },
+                )
+            }
+            composable("bulk_import") {
+                BulkImportScreen(
+                    vm = vm,
+                    onLoadTxt = { loadBulkImportTxt.launch(arrayOf("text/plain", "*/*")) },
+                    onBack = { nav.popBackStack() },
                 )
             }
             composable("player") {

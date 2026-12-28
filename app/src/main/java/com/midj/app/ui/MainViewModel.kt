@@ -24,6 +24,8 @@ import com.midj.app.playback.PlayerConnection
 import com.midj.app.scan.ScanWorker
 import com.midj.core.Taxonomy
 import com.midj.core.TextNorm
+import com.midj.core.classify.BulkExportMode
+import com.midj.core.classify.BulkImportPreview
 import com.midj.core.classify.DataSource
 import com.midj.core.classify.MoodClassifier
 import com.midj.core.filter.CommandParser
@@ -45,6 +47,8 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -127,6 +131,21 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val backupStatus = MutableStateFlow<String?>(null)
     val singleClassifyingTrackId = MutableStateFlow<Long?>(null)
 
+    // ---------- Fase 6: Exportador/Importador texto plano y re-evaluación offline ----------
+    val bulkExportText = MutableStateFlow("")
+    val bulkExportCount = MutableStateFlow(0)
+    val bulkExportMode = MutableStateFlow(BulkExportMode.INCOMPLETE_ONLY)
+    val bulkExportBusy = MutableStateFlow(false)
+
+    val bulkImportRawText = MutableStateFlow("")
+    val bulkImportOverwriteManual = MutableStateFlow(false)
+    val bulkImportPreview = MutableStateFlow<BulkImportPreview?>(null)
+    val bulkImportBusy = MutableStateFlow(false)
+    val bulkImportMessage = MutableStateFlow<String?>(null)
+
+    val offlineReevalBusy = MutableStateFlow(false)
+    val offlineReevalMessage = MutableStateFlow<String?>(null)
+
     private val _events = MutableSharedFlow<UndoMessage>(extraBufferCapacity = 8)
     val events: SharedFlow<UndoMessage> = _events
 
@@ -136,13 +155,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     val djEffectiveFilter: StateFlow<DjFilter> = combine(djQuery, djChips) { q, chips ->
         CommandParser.parse(q).mergeWith(chips)
-    }.stateIn(viewModelScope, SharingStarted.Eagerly, DjFilter())
+    }.distinctUntilChanged().stateIn(viewModelScope, SharingStarted.Eagerly, DjFilter())
 
     val exclusions: StateFlow<List<ExclusionRule>> = djDao.exclusions()
         .map { list ->
             val today = todayIso()
             list.mapNotNull { it.toRule() }.filter { it.isActiveOn(today) }
         }
+        .distinctUntilChanged()
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     val savedLists: StateFlow<List<SavedListEntity>> = djDao.savedLists()
@@ -156,6 +176,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             links.groupBy({ it.trackId }, { TextNorm.normalize(it.artistName) })
                 .mapValues { it.value.toSet() }
         }
+        .flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
 
     private val projectedTracks: StateFlow<List<FilterableTrack>> = combine(
@@ -163,7 +184,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         artistLinksByTrack,
     ) { all, linksMap ->
         all.map { twc -> toFilterable(twc, linksMap[twc.track.id].orEmpty()) }
-    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    }.flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     val djFacets: StateFlow<FacetState> = combine(
         projectedTracks,
@@ -171,11 +193,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         exclusions,
     ) { project, filter, excl ->
         FacetEngine.compute(project, filter, excl, todayIso())
-    }.stateIn(
-        viewModelScope,
-        SharingStarted.Eagerly,
-        FacetState(emptyList(), emptyList(), emptyList(), emptyList(), emptyList(), emptyList(), emptyList()),
-    )
+    }.flowOn(Dispatchers.Default)
+        .distinctUntilChanged()
+        .stateIn(
+            viewModelScope,
+            SharingStarted.Eagerly,
+            FacetState(emptyList(), emptyList(), emptyList(), emptyList(), emptyList(), emptyList(), emptyList()),
+        )
 
     val djFilteredTracks: StateFlow<List<TrackWithClass>> = combine(
         allTracksWithClass,
@@ -186,7 +210,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val byId = all.associateBy { it.track.id }
         val matched = FilterEngine.filter(project, filter, excl, todayIso())
         matched.mapNotNull { byId[it.trackId] }
-    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    }.flowOn(Dispatchers.Default)
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     init {
         viewModelScope.launch(Dispatchers.IO) {
@@ -502,35 +528,158 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun exportCorrectionsTo(uri: Uri) {
+    // ---------- Fase 6: Exportador / Importador inteligente en texto plano ----------
+    fun generateBulkArtistList(mode: BulkExportMode) {
+        bulkExportMode.value = mode
+        if (bulkExportBusy.value) return
+        bulkExportBusy.value = true
         viewModelScope.launch {
-            backupStatus.value = "Exportando…"
+            val (text, count) = withContext(Dispatchers.IO) {
+                midj.classifier.exportCompactArtistsForAi(mode)
+            }
+            bulkExportText.value = text
+            bulkExportCount.value = count
+            bulkExportBusy.value = false
+        }
+    }
+
+    fun saveBulkExportTxtTo(uri: Uri) {
+        val text = bulkExportText.value
+        if (text.isBlank()) return
+        viewModelScope.launch {
             val msg = withContext(Dispatchers.IO) {
                 runCatching {
-                    val json = midj.classifier.exportCorrectionsJson()
                     getApplication<Application>().contentResolver.openOutputStream(uri)?.use { out ->
-                        out.write(json.toByteArray(Charsets.UTF_8))
+                        out.write(text.toByteArray(Charsets.UTF_8))
                     } ?: error("No se pudo abrir el archivo de destino")
-                    "Correcciones exportadas correctamente."
+                    "Lista de ${bulkExportCount.value} artistas guardada como .txt."
+                }.getOrElse { "Error al guardar .txt: ${it.message ?: it.javaClass.simpleName}" }
+            }
+            _events.tryEmit(UndoMessage(msg))
+        }
+    }
+
+    fun updateBulkImportRawText(raw: String) {
+        bulkImportRawText.value = raw
+        bulkImportPreview.value = null
+        bulkImportMessage.value = null
+    }
+
+    fun setBulkImportOverwriteManual(overwrite: Boolean) {
+        bulkImportOverwriteManual.value = overwrite
+        // Si ya había una vista previa analizada, la recalculamos al vuelo para reflejar el cambio.
+        if (bulkImportPreview.value != null && bulkImportRawText.value.isNotBlank()) {
+            analyzeBulkImportText()
+        }
+    }
+
+    fun loadBulkImportTxtFrom(uri: Uri) {
+        viewModelScope.launch {
+            val loaded = withContext(Dispatchers.IO) {
+                runCatching {
+                    getApplication<Application>().contentResolver.openInputStream(uri)?.use { inp ->
+                        inp.bufferedReader(Charsets.UTF_8).readText()
+                    }
+                }.getOrNull()
+            }
+            if (loaded != null) {
+                bulkImportRawText.value = loaded
+                bulkImportPreview.value = null
+                bulkImportMessage.value = "Archivo .txt cargado (${loaded.lines().count { it.isNotBlank() }} líneas). Pulsa «Analizar»."
+            } else {
+                bulkImportMessage.value = "No se pudo leer el archivo .txt seleccionado."
+            }
+        }
+    }
+
+    fun analyzeBulkImportText() {
+        val raw = bulkImportRawText.value
+        if (raw.isBlank() || bulkImportBusy.value) return
+        bulkImportBusy.value = true
+        bulkImportMessage.value = null
+        val overwrite = bulkImportOverwriteManual.value
+        viewModelScope.launch {
+            val preview = withContext(Dispatchers.IO) {
+                midj.classifier.previewBulkTextImport(raw, overwrite)
+            }
+            bulkImportPreview.value = preview
+            bulkImportBusy.value = false
+        }
+    }
+
+    fun applyBulkImportPreview() {
+        val preview = bulkImportPreview.value ?: return
+        if (!preview.hasApplicableChanges || bulkImportBusy.value) return
+        bulkImportBusy.value = true
+        val overwrite = bulkImportOverwriteManual.value
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                midj.classifier.applyBulkTextImport(preview, overwrite, midj.runLog)
+            }
+            bulkImportBusy.value = false
+            bulkImportPreview.value = null
+            val msg = "Clasificación aplicada [Manual]: ${res.artistsUpdated} artistas y ${res.tracksUpdated} canciones" +
+                if (res.exceptionsApplied > 0) " (${res.exceptionsApplied} excepciones por pista)." else "."
+            bulkImportMessage.value = msg
+            _events.tryEmit(UndoMessage(msg))
+        }
+    }
+
+    fun clearBulkImportSession() {
+        bulkImportRawText.value = ""
+        bulkImportPreview.value = null
+        bulkImportMessage.value = null
+    }
+
+    /** Re-evaluación instantánea 100 % sin internet: reglas locales + idiomas + moods (sin pisar [Manual]). */
+    fun reevaluateOfflineNow() {
+        if (offlineReevalBusy.value) return
+        offlineReevalBusy.value = true
+        offlineReevalMessage.value = "Re-evaluando reglas, idiomas y estados de ánimo…"
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                midj.classifier.reevaluateOfflineRulesAndMoods(midj.runLog)
+            }
+            offlineReevalBusy.value = false
+            val msg = "Listo (sin internet): ${res.totalTracks} canciones evaluadas · " +
+                "Idioma: ${res.withLanguage} · Estado de ánimo: ${res.withMoods} · Por revisar: ${res.reviewTracks}."
+            offlineReevalMessage.value = msg
+            _events.tryEmit(UndoMessage(msg))
+        }
+    }
+
+    fun exportCorrectionsTo(uri: Uri) {
+        viewModelScope.launch {
+            backupStatus.value = "Exportando respaldo JSON…"
+            val msg = withContext(Dispatchers.IO) {
+                runCatching {
+                    val res = midj.classifier.exportCorrectionsJson()
+                    getApplication<Application>().contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(res.json.toByteArray(Charsets.UTF_8))
+                    } ?: error("No se pudo abrir el archivo de destino")
+                    "Respaldo JSON exportado: ${res.artistCount} artistas y ${res.trackCount} canciones " +
+                        "(géneros, subgéneros, país, idioma, década y estado de ánimo)."
                 }.getOrElse { "Error al exportar: ${it.message ?: it.javaClass.simpleName}" }
             }
             backupStatus.value = msg
+            _events.tryEmit(UndoMessage(msg))
         }
     }
 
     fun importCorrectionsFrom(uri: Uri) {
         viewModelScope.launch {
-            backupStatus.value = "Importando…"
+            backupStatus.value = "Restaurando respaldo JSON…"
             val msg = withContext(Dispatchers.IO) {
                 runCatching {
                     val raw = getApplication<Application>().contentResolver.openInputStream(uri)?.use { inp ->
                         inp.bufferedReader(Charsets.UTF_8).readText()
                     } ?: error("No se pudo leer el archivo")
                     val (artistsN, tracksN) = midj.classifier.importCorrectionsJson(raw)
-                    "Importación lista: $artistsN artistas y $tracksN canciones actualizadas."
+                    "Respaldo restaurado: $artistsN artistas y $tracksN canciones actualizadas."
                 }.getOrElse { "Error al importar: ${it.message ?: it.javaClass.simpleName}" }
             }
             backupStatus.value = msg
+            _events.tryEmit(UndoMessage(msg))
         }
     }
 

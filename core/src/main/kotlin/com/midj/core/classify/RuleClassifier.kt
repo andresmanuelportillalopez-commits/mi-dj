@@ -62,11 +62,7 @@ object RuleClassifier {
             reasons += ReviewReason.DECADE_REVIEW
         }
 
-        // ---------- 3. Idioma ----------
-        val language: SourcedValue<String>? = Languages.normalize(manualTrack?.language)
-            ?.let { SourcedValue(it, DataSource.MANUAL) }
-
-        // ---------- 4. Género y subgénero (por canción, con cascada gratuita) ----------
+        // ---------- 3. Género y subgénero (por canción, con cascada gratuita) ----------
         val genres = LinkedHashMap<String, SourcedValue<String>>()
         val subgenres = LinkedHashMap<String, SourcedValue<String>>()
 
@@ -160,6 +156,18 @@ object RuleClassifier {
                 }
             }
         }
+
+        // ---------- 4. Idioma (Manual siempre manda; si falta, LanguageDetector offline conservador) ----------
+        val language: SourcedValue<String>? = Languages.normalize(manualTrack?.language)
+            ?.let { SourcedValue(it, DataSource.MANUAL) }
+            ?: LanguageDetector.detect(
+                title = input.title,
+                artistCountry = country?.value,
+                genres = genres.keys,
+                subgenres = subgenres.keys,
+                tagGenres = input.tagGenres,
+                album = input.album,
+            )?.let { SourcedValue(it, DataSource.RULES) }
 
         val externalTags = buildList {
             addAll(mbTrack?.recordingGenres.orEmpty())

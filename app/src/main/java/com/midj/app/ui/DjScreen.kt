@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
@@ -46,6 +47,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -78,13 +80,12 @@ import com.midj.core.classify.Languages
 import com.midj.core.classify.Mood
 import com.midj.core.filter.ExclusionScope
 import com.midj.core.filter.ExclusionType
+import com.midj.core.filter.FacetItem
 
 /**
- * Pantalla principal «Mi DJ» (Fase 5 — 100 % sin conexión):
- * Mapa conceptual de 3 niveles con filtros facetados en vivo y CERO chips muertos:
- *  - Nivel 1 (siempre visible): Estado de ánimo + Género principal (solo chips con > 0 canciones).
- *  - Nivel 2 (contextual): Subgéneros disponibles para los géneros marcados (oculto si no hay género).
- *  - Nivel 3 (plegable en «Más filtros»): País, Idioma, Década y Origen.
+ * Pantalla principal «Mi DJ» (Fases 5 y 6 — 100 % sin conexión):
+ * Mapa conceptual de 3 niveles con filtros facetados en vivo, CERO chips muertos y claves
+ * estables por ID en LazyRow para evitar parpadeos en pantalla AMOLED al tocar rápido.
  */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -143,7 +144,7 @@ fun DjScreen(
 
         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 20.dp)) {
             // Barra de orden por texto y voz (100% sin conexión)
-            item {
+            item(key = "dj_query_bar") {
                 Row(
                     Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -172,15 +173,20 @@ fun DjScreen(
 
             // Listas guardadas (1 toque para aplicar)
             if (savedLists.isNotEmpty()) {
-                item {
-                    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
-                        Text("Listas guardadas", style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        Row(
-                            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                item(key = "dj_saved_lists") {
+                    Column(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+                        Text(
+                            "Listas guardadas",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 16.dp),
+                        )
+                        LazyRow(
+                            Modifier.fillMaxWidth(),
+                            contentPadding = PaddingValues(horizontal = 16.dp),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            savedLists.forEach { saved ->
+                            items(savedLists, key = { it.id }) { saved ->
                                 InputChip(
                                     selected = false,
                                     onClick = { vm.loadSavedList(saved) },
@@ -198,64 +204,55 @@ fun DjScreen(
                 }
             }
 
-            // ---------- MAPA CONCEPTUAL DE 3 NIVELES (facetado, cero chips vacíos) ----------
-            item {
+            // ---------- MAPA CONCEPTUAL DE 3 NIVELES (facetado, cero chips vacíos, sin parpadeo) ----------
+            item(key = "dj_facets_panel") {
                 Column(
-                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                    Modifier.fillMaxWidth().padding(vertical = 4.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     // NIVEL 1a: Estado de ánimo (puerta de entrada)
                     if (facets.moods.isNotEmpty()) {
-                        Text("Estado de ánimo", style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        Row(
-                            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            facets.moods.forEach { item ->
-                                FilterChip(
-                                    selected = item.value in chips.moods,
-                                    onClick = { vm.toggleMoodChip(item.value) },
-                                    label = { Text("${item.label} (${item.count})") },
-                                )
-                            }
-                        }
+                        Text(
+                            "Estado de ánimo",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 16.dp),
+                        )
+                        FacetChipRow(
+                            items = facets.moods,
+                            isSelected = { it in chips.moods },
+                            onToggle = vm::toggleMoodChip,
+                        )
                     }
 
                     // NIVEL 1b: Géneros principales (puerta de entrada)
                     if (facets.genres.isNotEmpty()) {
-                        Text("Género", style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        Row(
-                            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            facets.genres.forEach { item ->
-                                FilterChip(
-                                    selected = item.value in chips.genres,
-                                    onClick = { vm.toggleGenreChip(item.value) },
-                                    label = { Text("${item.label} (${item.count})") },
-                                )
-                            }
-                        }
+                        Text(
+                            "Género",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 16.dp),
+                        )
+                        FacetChipRow(
+                            items = facets.genres,
+                            isSelected = { it in chips.genres },
+                            onToggle = vm::toggleGenreChip,
+                        )
                     }
 
                     // NIVEL 2: Subgéneros contextuales (solo visible si hay 1 o más géneros seleccionados)
                     if (facets.subgenres.isNotEmpty()) {
-                        Text("Subgénero", style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.primary)
-                        Row(
-                            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            facets.subgenres.forEach { item ->
-                                FilterChip(
-                                    selected = item.value in chips.subgenres,
-                                    onClick = { vm.toggleSubgenreChip(item.value) },
-                                    label = { Text("${item.label} (${item.count})") },
-                                )
-                            }
-                        }
+                        Text(
+                            "Subgénero",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(horizontal = 16.dp),
+                        )
+                        FacetChipRow(
+                            items = facets.subgenres,
+                            isSelected = { it in chips.subgenres },
+                            onToggle = vm::toggleSubgenreChip,
+                        )
                     }
 
                     // NIVEL 3: Refinamiento fino plegable (País, Idioma, Década, Origen)
@@ -263,7 +260,10 @@ fun DjScreen(
                         facets.decades.isNotEmpty() || facets.origins.isNotEmpty()
                     if (hasAnyLevel3) {
                         Row(
-                            Modifier.fillMaxWidth().clickable { showLevel3 = !showLevel3 }.padding(vertical = 6.dp),
+                            Modifier
+                                .fillMaxWidth()
+                                .clickable { showLevel3 = !showLevel3 }
+                                .padding(horizontal = 16.dp, vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             val badgeSuffix = if (level3ActiveCount > 0) " · $level3ActiveCount activos" else ""
@@ -283,68 +283,56 @@ fun DjScreen(
 
                         if (showLevel3) {
                             if (facets.countries.isNotEmpty()) {
-                                Text("País", style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                Row(
-                                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    facets.countries.forEach { item ->
-                                        FilterChip(
-                                            selected = item.value in chips.countries,
-                                            onClick = { vm.toggleCountryChip(item.value) },
-                                            label = { Text("${item.label} (${item.count})") },
-                                        )
-                                    }
-                                }
+                                Text(
+                                    "País",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(horizontal = 16.dp),
+                                )
+                                FacetChipRow(
+                                    items = facets.countries,
+                                    isSelected = { it in chips.countries },
+                                    onToggle = vm::toggleCountryChip,
+                                )
                             }
                             if (facets.languages.isNotEmpty()) {
-                                Text("Idioma", style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                Row(
-                                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    facets.languages.forEach { item ->
-                                        FilterChip(
-                                            selected = item.value in chips.languages,
-                                            onClick = { vm.toggleLanguageChip(item.value) },
-                                            label = { Text("${item.label} (${item.count})") },
-                                        )
-                                    }
-                                }
+                                Text(
+                                    "Idioma",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(horizontal = 16.dp),
+                                )
+                                FacetChipRow(
+                                    items = facets.languages,
+                                    isSelected = { it in chips.languages },
+                                    onToggle = vm::toggleLanguageChip,
+                                )
                             }
                             if (facets.decades.isNotEmpty()) {
-                                Text("Década", style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                Row(
-                                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    facets.decades.forEach { item ->
-                                        FilterChip(
-                                            selected = item.value in chips.decades,
-                                            onClick = { vm.toggleDecadeChip(item.value) },
-                                            label = { Text("${item.label} (${item.count})") },
-                                        )
-                                    }
-                                }
+                                Text(
+                                    "Década",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(horizontal = 16.dp),
+                                )
+                                FacetChipRow(
+                                    items = facets.decades,
+                                    isSelected = { it in chips.decades },
+                                    onToggle = vm::toggleDecadeChip,
+                                )
                             }
                             if (facets.origins.isNotEmpty()) {
-                                Text("Origen", style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                Row(
-                                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    facets.origins.forEach { item ->
-                                        FilterChip(
-                                            selected = item.value in chips.origins,
-                                            onClick = { vm.toggleOriginChip(item.value) },
-                                            label = { Text("${item.label} (${item.count})") },
-                                        )
-                                    }
-                                }
+                                Text(
+                                    "Origen",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(horizontal = 16.dp),
+                                )
+                                FacetChipRow(
+                                    items = facets.origins,
+                                    isSelected = { it in chips.origins },
+                                    onToggle = vm::toggleOriginChip,
+                                )
                             }
                         }
                     }
@@ -676,3 +664,40 @@ fun RunLogScreen(vm: MainViewModel, onBack: () -> Unit) {
         }
     }
 }
+
+@Composable
+private fun <T> FacetChipRow(
+    items: List<FacetItem<T>>,
+    isSelected: (T) -> Boolean,
+    onToggle: (T) -> Unit,
+) {
+    val chipColors = FilterChipDefaults.filterChipColors(
+        containerColor = MaterialTheme.colorScheme.surfaceContainer,
+        labelColor = MaterialTheme.colorScheme.onSurface,
+        selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+        selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer,
+        selectedLeadingIconColor = MaterialTheme.colorScheme.onPrimaryContainer,
+    )
+    LazyRow(
+        modifier = Modifier.fillMaxWidth(),
+        contentPadding = PaddingValues(horizontal = 16.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        items(items, key = { it.value.toString() }) { item ->
+            val selected = isSelected(item.value)
+            FilterChip(
+                selected = selected,
+                onClick = { onToggle(item.value) },
+                colors = chipColors,
+                border = FilterChipDefaults.filterChipBorder(
+                    enabled = true,
+                    selected = selected,
+                    borderColor = MaterialTheme.colorScheme.outlineVariant,
+                    selectedBorderColor = MaterialTheme.colorScheme.primary,
+                ),
+                label = { Text("${item.label} (${item.count})") },
+            )
+        }
+    }
+}
+

@@ -19,6 +19,13 @@ import com.midj.core.classify.AiResultMerger
 import com.midj.core.classify.AiTrackPrompt
 import com.midj.core.classify.ArtistClassification
 import com.midj.core.classify.ArtistCorrectionItem
+import com.midj.core.classify.BulkArtistExportItem
+import com.midj.core.classify.BulkCatalogArtist
+import com.midj.core.classify.BulkCatalogTrack
+import com.midj.core.classify.BulkExportMode
+import com.midj.core.classify.BulkImportPreview
+import com.midj.core.classify.BulkLibraryCatalog
+import com.midj.core.classify.BulkTextClassifier
 import com.midj.core.classify.CorrectionsCodec
 import com.midj.core.classify.CorrectionsExport
 import com.midj.core.classify.Countries
@@ -36,6 +43,25 @@ import com.midj.core.classify.SourcedValue
 import com.midj.core.classify.TrackClassification
 import com.midj.core.classify.TrackCorrectionItem
 import com.midj.core.classify.TrackInput
+
+data class BackupExportResult(
+    val json: String,
+    val artistCount: Int,
+    val trackCount: Int,
+)
+
+data class BulkApplyResult(
+    val artistsUpdated: Int,
+    val tracksUpdated: Int,
+    val exceptionsApplied: Int,
+)
+
+data class OfflineReevalResult(
+    val totalTracks: Int,
+    val withLanguage: Int,
+    val withMoods: Int,
+    val reviewTracks: Int,
+)
 
 /**
  * Puente entre Room y `:core`:
@@ -608,11 +634,263 @@ class ClassificationRepository(private val db: AppDatabase) {
         if (updated.isNotEmpty()) dao.upsertTrackClassifications(updated)
     }
 
-    suspend fun exportCorrectionsJson(): String {
+    /**
+     * Re-evaluación 100 % offline (Fase 6): aplica reglas locales, LanguageDetector y MoodClassifier
+     * refinado (usando etiquetas crudas ya cacheadas) sobre toda la biblioteca sin tocar [Manual].
+     */
+    suspend fun reevaluateOfflineRulesAndMoods(runLog: AnalysisRunLog? = null): OfflineReevalResult {
+        val startedAt = System.currentTimeMillis()
+        recomputeRulesOnly(null)
+        val classes = dao.allTrackClasses()
+        val withLang = classes.count { !it.language.isNullOrBlank() }
+        val withMoods = classes.count { SourcedJson.decode(it.moodsJson).isNotEmpty() }
+        val review = classes.count { it.needsReview }
+        val elapsedMs = System.currentTimeMillis() - startedAt
+        runLog?.startNewRun("Re-evaluación offline (reglas + idioma + estados de ánimo)")
+        runLog?.append(
+            "Evaluadas ${classes.size} canciones en ${elapsedMs}ms (sin internet, [Manual] intacto) · " +
+                "Idioma=$withLang · Mood=$withMoods · Por revisar=$review"
+        )
+        return OfflineReevalResult(
+            totalTracks = classes.size,
+            withLanguage = withLang,
+            withMoods = withMoods,
+            reviewTracks = review,
+        )
+    }
+
+    /**
+     * Genera lista compacta de artistas con hasta 2 títulos de ejemplo para clasificar con cualquier IA.
+     */
+    suspend fun exportCompactArtistsForAi(mode: BulkExportMode): Pair<String, Int> {
+        val artists = dao.allArtists()
+        val tracksById = dao.allTracks().associateBy { it.id }
+        val linksByTrack = dao.allArtistLinks().groupBy { it.trackId }
+        val artistClasses = dao.allArtistClasses().associateBy { it.artistId }
+        val trackClasses = dao.allTrackClasses().associateBy { it.trackId }
+
+        val mainTrackIdsByArtist = LinkedHashMap<Long, MutableList<Long>>()
+        for ((trackId, links) in linksByTrack) {
+            val mainArtistId = links.firstOrNull()?.artistId ?: continue
+            mainTrackIdsByArtist.getOrPut(mainArtistId) { ArrayList() }.add(trackId)
+        }
+
+        val items = artists.mapNotNull { artist ->
+            val trackIds = mainTrackIdsByArtist[artist.id].orEmpty()
+            if (trackIds.isEmpty()) return@mapNotNull null
+            val sampleTitles = trackIds.mapNotNull { tracksById[it]?.title }
+            val aCls = artistClasses[artist.id]
+            val missingCountry = aCls?.country.isNullOrBlank()
+            val anyTrackIncomplete = trackIds.any { tid ->
+                val tc = trackClasses[tid]
+                tc == null ||
+                    SourcedJson.decode(tc.genresJson).isEmpty() ||
+                    SourcedJson.decode(tc.moodsJson).isEmpty() ||
+                    tc.language.isNullOrBlank() ||
+                    tc.needsReview
+            }
+            BulkArtistExportItem(
+                artistId = artist.id,
+                artistName = artist.name,
+                sampleTitles = sampleTitles,
+                isIncomplete = missingCountry || anyTrackIncomplete,
+            )
+        }
+
+        val text = BulkTextClassifier.exportCompactArtistList(items, mode)
+        val count = if (text.isBlank()) 0 else text.count { it == '\n' } + 1
+        return text to count
+    }
+
+    /** Analiza texto plano pegado y genera vista previa obligatoria antes de escribir en Room. */
+    suspend fun previewBulkTextImport(rawText: String, overwriteManual: Boolean): BulkImportPreview {
+        val artists = dao.allArtists()
+        val tracks = dao.allTracks()
+        val linksByTrack = dao.allArtistLinks().groupBy { it.trackId }
+        val manualArtists = dao.allArtistManuals().associateBy { it.artistId }
+        val manualTracks = dao.allTrackManuals().associateBy { it.trackId }
+
+        val catalog = BulkLibraryCatalog(
+            artists = artists.map { a ->
+                BulkCatalogArtist(
+                    artistId = a.id,
+                    name = a.name,
+                    hasManualCountry = !manualArtists[a.id]?.country.isNullOrBlank(),
+                )
+            },
+            tracks = tracks.map { t ->
+                val links = linksByTrack[t.id].orEmpty()
+                val main = links.firstOrNull()
+                val tm = manualTracks[t.id]
+                BulkCatalogTrack(
+                    trackId = t.id,
+                    title = t.title,
+                    mainArtistId = main?.artistId,
+                    mainArtistName = main?.artistName ?: t.artistDisplay,
+                    allArtistIds = links.map { it.artistId }.toSet(),
+                    hasManualGenres = !tm?.genres.isNullOrBlank() || !tm?.subgenres.isNullOrBlank(),
+                    hasManualLanguage = !tm?.language.isNullOrBlank(),
+                    hasManualMoods = !tm?.moods.isNullOrBlank(),
+                )
+            },
+        )
+        return BulkTextClassifier.previewImport(rawText, catalog, overwriteManual)
+    }
+
+    /**
+     * Aplica la vista previa confirmada guardando todo con origen [Manual] (protegido contra
+     * sobrescrituras de MusicBrainz/Deezer/iTunes/Wikidata). Excepciones `::` tienen prioridad sobre artista.
+     */
+    suspend fun applyBulkTextImport(
+        preview: BulkImportPreview,
+        overwriteManual: Boolean,
+        runLog: AnalysisRunLog? = null,
+    ): BulkApplyResult {
+        if (!preview.hasApplicableChanges) return BulkApplyResult(0, 0, 0)
+        val now = System.currentTimeMillis()
+        val exceptionTrackIds = preview.trackExceptions.map { it.trackId }.toSet()
+        val touchedTrackIds = LinkedHashSet<Long>()
+        val touchedArtistIds = LinkedHashSet<Long>()
+
+        db.withTransaction {
+            // 1. Reglas por artista
+            for (rule in preview.artistRules) {
+                var artistTouched = false
+                if (rule.country != null) {
+                    val prevArtist = dao.artistManual(rule.artistId)
+                    if (prevArtist?.country.isNullOrBlank() || overwriteManual) {
+                        dao.upsertArtistManual(ArtistManualEntity(rule.artistId, rule.country, now))
+                        touchedArtistIds += rule.artistId
+                        artistTouched = true
+                    }
+                }
+
+                val wantsTrackFields = rule.genres != null || rule.subgenres != null ||
+                    rule.language != null || rule.moods != null
+                if (wantsTrackFields) {
+                    val mainTracks = dao.mainArtistTrackIds(rule.artistId)
+                    for (tid in mainTracks) {
+                        if (tid in exceptionTrackIds) continue // Excepción por pista tiene prioridad
+                        val changed = mergeTrackManual(
+                            trackId = tid,
+                            genres = rule.genres,
+                            subgenres = rule.subgenres,
+                            language = rule.language,
+                            moods = rule.moods,
+                            overwriteManual = overwriteManual,
+                            now = now,
+                        )
+                        if (changed) {
+                            touchedTrackIds += tid
+                            artistTouched = true
+                        }
+                    }
+                }
+                if (artistTouched) touchedArtistIds += rule.artistId
+            }
+
+            // 2. Excepciones por canción específica (prioridad sobre artista)
+            for (ex in preview.trackExceptions) {
+                val exArtistId = ex.artistId
+                if (ex.country != null && exArtistId != null) {
+                    val prevArtist = dao.artistManual(exArtistId)
+                    if (prevArtist?.country.isNullOrBlank() || overwriteManual) {
+                        dao.upsertArtistManual(ArtistManualEntity(exArtistId, ex.country, now))
+                        touchedArtistIds += exArtistId
+                    }
+                }
+                val changed = mergeTrackManual(
+                    trackId = ex.trackId,
+                    genres = ex.genres,
+                    subgenres = ex.subgenres,
+                    language = ex.language,
+                    moods = ex.moods,
+                    overwriteManual = overwriteManual,
+                    now = now,
+                )
+                if (changed || ex.country != null) {
+                    touchedTrackIds += ex.trackId
+                    ex.artistId?.let { touchedArtistIds += it }
+                }
+            }
+        }
+
+        if (touchedArtistIds.isNotEmpty()) {
+            touchedTrackIds += dao.trackIdsOfArtists(touchedArtistIds.toList())
+        }
+        if (touchedTrackIds.isNotEmpty() || touchedArtistIds.isNotEmpty()) {
+            recomputeRulesOnly(touchedTrackIds.toList(), touchedArtistIds.toList())
+        }
+
+        val result = BulkApplyResult(
+            artistsUpdated = touchedArtistIds.size,
+            tracksUpdated = touchedTrackIds.size,
+            exceptionsApplied = preview.trackExceptions.size,
+        )
+        runLog?.startNewRun("Importación masiva en texto plano")
+        runLog?.append(
+            "Aplicado con origen [Manual] (sobrescribir=${if (overwriteManual) "SÍ" else "NO"}): " +
+                "${result.artistsUpdated} artistas, ${result.tracksUpdated} canciones (${result.exceptionsApplied} excepciones)."
+        )
+        return result
+    }
+
+    private suspend fun mergeTrackManual(
+        trackId: Long,
+        genres: List<String>?,
+        subgenres: List<String>?,
+        language: String?,
+        moods: List<String>?,
+        overwriteManual: Boolean,
+        now: Long,
+    ): Boolean {
+        val prev = dao.trackManual(trackId)
+        val prevHasGenres = !prev?.genres.isNullOrBlank() || !prev?.subgenres.isNullOrBlank()
+        val prevHasLang = !prev?.language.isNullOrBlank()
+        val prevHasMoods = !prev?.moods.isNullOrBlank()
+
+        val canApplyGenres = (genres != null || subgenres != null) && (!prevHasGenres || overwriteManual)
+        val canApplyLang = language != null && (!prevHasLang || overwriteManual)
+        val canApplyMoods = moods != null && (!prevHasMoods || overwriteManual)
+        if (!canApplyGenres && !canApplyLang && !canApplyMoods) return false
+
+        val nextGenres = if (canApplyGenres) {
+            val gSet = LinkedHashSet<String>()
+            genres.orEmpty().filter { Taxonomy.genre(it) != null }.forEach { gSet += it }
+            subgenres.orEmpty().forEach { s -> Taxonomy.parentOf(s)?.let { gSet += it } }
+            gSet.joinToString(",")
+        } else prev?.genres ?: ""
+
+        val nextSubs = if (canApplyGenres) {
+            subgenres.orEmpty().filter { Taxonomy.parentOf(it) != null }.distinct().joinToString(",")
+        } else prev?.subgenres ?: ""
+
+        val nextLang = if (canApplyLang) Languages.normalize(language) else prev?.language
+        val nextMoods = if (canApplyMoods) {
+            moods.orEmpty().mapNotNull { Mood.fromId(it)?.id }.distinct().joinToString(",")
+        } else prev?.moods ?: ""
+
+        dao.upsertTrackManual(
+            TrackManualEntity(
+                trackId = trackId,
+                genres = nextGenres,
+                subgenres = nextSubs,
+                language = nextLang,
+                decade = prev?.decade,
+                updatedAt = now,
+                moods = nextMoods,
+            )
+        )
+        return true
+    }
+
+    suspend fun exportCorrectionsJson(): BackupExportResult {
         val artistsById = dao.allArtists().associateBy { it.id }
         val tracksById = dao.allTracks().associateBy { it.id }
+        val linksByTrack = dao.allArtistLinks().groupBy { it.trackId }
+        val manualArtistsById = dao.allArtistManuals().associateBy { it.artistId }
 
-        val artistItems = dao.allArtistManuals().mapNotNull { m ->
+        val artistItems = manualArtistsById.values.mapNotNull { m ->
             val a = artistsById[m.artistId] ?: return@mapNotNull null
             val country = m.country ?: return@mapNotNull null
             ArtistCorrectionItem(a.normalized, a.name, country)
@@ -623,6 +901,8 @@ class ClassificationRepository(private val db: AppDatabase) {
                 m.genres.split(',').filter { it.isNotBlank() },
                 m.subgenres.split(',').filter { it.isNotBlank() },
             )
+            val mainArtistId = linksByTrack[t.id]?.firstOrNull()?.artistId
+            val artistCountry = mainArtistId?.let { manualArtistsById[it]?.country }
             TrackCorrectionItem(
                 isrc = t.isrc,
                 fileName = t.fileName,
@@ -633,9 +913,10 @@ class ClassificationRepository(private val db: AppDatabase) {
                 language = m.language,
                 decade = m.decade,
                 moods = m.moods.split(',').mapNotNull { Mood.fromId(it)?.id }.distinct(),
+                country = artistCountry,
             )
         }
-        return CorrectionsCodec.encode(
+        val json = CorrectionsCodec.encode(
             CorrectionsExport(
                 version = 1,
                 exportedAt = System.currentTimeMillis(),
@@ -643,12 +924,18 @@ class ClassificationRepository(private val db: AppDatabase) {
                 tracks = trackItems,
             )
         )
+        return BackupExportResult(
+            json = json,
+            artistCount = artistItems.size,
+            trackCount = trackItems.size,
+        )
     }
 
     suspend fun importCorrectionsJson(raw: String): Pair<Int, Int> {
         val data = CorrectionsCodec.decode(raw)
         val artistsByNorm = dao.allArtists().associateBy { it.normalized }
         val allTracks = dao.allTracks()
+        val linksByTrack = dao.allArtistLinks().groupBy { it.trackId }
         val byIsrc = allTracks.filter { !it.isrc.isNullOrBlank() }.associateBy { it.isrc!!.trim().uppercase() }
         val byFile = allTracks.associateBy { it.fileName.lowercase() }
         val byTitleArtist = allTracks.associateBy {
@@ -656,7 +943,7 @@ class ClassificationRepository(private val db: AppDatabase) {
         }
 
         val now = System.currentTimeMillis()
-        var artistsApplied = 0
+        val appliedArtistIds = LinkedHashSet<Long>()
         var tracksApplied = 0
 
         db.withTransaction {
@@ -664,7 +951,7 @@ class ClassificationRepository(private val db: AppDatabase) {
                 val target = artistsByNorm[a.artistNormalized] ?: continue
                 val country = Countries.normalize(a.country) ?: continue
                 dao.upsertArtistManual(ArtistManualEntity(target.id, country, now))
-                artistsApplied++
+                appliedArtistIds += target.id
             }
             for (t in data.tracks) {
                 val target = t.isrc?.trim()?.uppercase()?.let { byIsrc[it] }
@@ -685,9 +972,17 @@ class ClassificationRepository(private val db: AppDatabase) {
                     )
                 )
                 tracksApplied++
+                val trackCountry = Countries.normalize(t.country)
+                if (trackCountry != null) {
+                    val mainArtistId = linksByTrack[target.id]?.firstOrNull()?.artistId
+                    if (mainArtistId != null && mainArtistId !in appliedArtistIds) {
+                        dao.upsertArtistManual(ArtistManualEntity(mainArtistId, trackCountry, now))
+                        appliedArtistIds += mainArtistId
+                    }
+                }
             }
         }
         recomputeRulesOnly(null)
-        return artistsApplied to tracksApplied
+        return appliedArtistIds.size to tracksApplied
     }
 }

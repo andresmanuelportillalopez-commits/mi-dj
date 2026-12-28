@@ -13,10 +13,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ListAlt
 import androidx.compose.material.icons.automirrored.filled.Rule
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.Block
+import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Download
@@ -52,6 +54,8 @@ fun SettingsScreen(
     onPickFolder: () -> Unit,
     onExportCorrections: () -> Unit,
     onImportCorrections: () -> Unit,
+    onOpenBulkExport: () -> Unit,
+    onOpenBulkImport: () -> Unit,
     onOpenRunLog: () -> Unit,
     onOpenExclusions: () -> Unit,
 ) {
@@ -64,6 +68,8 @@ fun SettingsScreen(
     val reviewCount by vm.reviewCount.collectAsState()
     val ai by vm.aiSettings.collectAsState()
     val backupMsg by vm.backupStatus.collectAsState()
+    val reevalBusy by vm.offlineReevalBusy.collectAsState()
+    val reevalMsg by vm.offlineReevalMessage.collectAsState()
 
     var apiKeyDraft by remember { mutableStateOf("") }
     var modelDraft by remember(ai.model) { mutableStateOf(ai.model) }
@@ -106,6 +112,27 @@ fun SettingsScreen(
                 }
             }
 
+            SectionCard("Clasificación masiva en texto plano") {
+                Text(
+                    "Exporta una lista compacta de artistas (todos o solo incompletos) para clasificar de golpe y pégala aquí con vista previa antes de guardar.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                BigButton(
+                    "Exportar lista de artistas para IA",
+                    Icons.AutoMirrored.Filled.ListAlt,
+                    onClick = onOpenBulkExport,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                BigButton(
+                    "Pegar e importar clasificación",
+                    Icons.Filled.ContentPaste,
+                    onClick = onOpenBulkImport,
+                    modifier = Modifier.fillMaxWidth(),
+                    tonal = true,
+                )
+            }
+
             SectionCard("Clasificación automática") {
                 Text(
                     "Clasificadas: $classifiedCount de $count · Por revisar: $reviewCount",
@@ -130,12 +157,20 @@ fun SettingsScreen(
                         modifier = Modifier.fillMaxWidth(),
                     )
                     BigButton(
-                        "Solo reglas locales (sin internet)",
+                        if (reevalBusy) "Re-evaluando sin internet…"
+                        else "Re-evaluar reglas, idiomas y estados de ánimo (sin internet)",
                         Icons.AutoMirrored.Filled.Rule,
-                        onClick = { vm.startClassification(useNetwork = false) },
+                        onClick = { if (!reevalBusy) vm.reevaluateOfflineNow() },
                         modifier = Modifier.fillMaxWidth(),
                         tonal = true,
                     )
+                    if (reevalMsg != null) {
+                        Text(
+                            reevalMsg!!,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
                 }
                 OutlinedTextField(
                     value = mbContactDraft,
@@ -243,9 +278,9 @@ fun SettingsScreen(
                 }
             }
 
-            SectionCard("Correcciones manuales (respaldo)") {
+            SectionCard("Correcciones manuales (respaldo .json)") {
                 Text(
-                    "Exporta o importa tus correcciones de géneros, países, idiomas y décadas en un archivo JSON (nunca incluye tu clave API).",
+                    "Exporta o importa tus correcciones de géneros, subgéneros, país, idioma, década y estado de ánimo en JSON (nunca incluye tu clave API).",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

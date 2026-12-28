@@ -3,7 +3,7 @@ package com.midj.core.classify
 import com.midj.core.TextNorm
 
 /**
- * 5 bloques claros de Estado de ánimo / Ambiente (Fase 5, 100 % gratuitos y sin IA).
+ * 5 bloques claros de Estado de ánimo / Ambiente (Fases 5 y 6, 100 % gratuitos y sin IA).
  */
 enum class Mood(val id: String, val label: String) {
     MELANCOLICO("melancolico", "Melancólico / Triste"),
@@ -14,38 +14,97 @@ enum class Mood(val id: String, val label: String) {
 
     companion object {
         private val byId = entries.associateBy { it.id }
+
+        private val aliases: Map<String, Mood> = buildMap {
+            for (m in Mood.entries) {
+                put(m.id, m)
+                put(TextNorm.normalize(m.label), m)
+            }
+            put("melancolico", MELANCOLICO)
+            put("melancolica", MELANCOLICO)
+            put("melancolia", MELANCOLICO)
+            put("triste", MELANCOLICO)
+            put("tristeza", MELANCOLICO)
+            put("nostalgico", MELANCOLICO)
+            put("nostalgica", MELANCOLICO)
+            put("sad", MELANCOLICO)
+            put("melancholic", MELANCOLICO)
+
+            put("romantico", ROMANTICO)
+            put("romantica", ROMANTICO)
+            put("romance", ROMANTICO)
+            put("romantic", ROMANTICO)
+            put("amor", ROMANTICO)
+
+            put("tranquilo", TRANQUILO)
+            put("tranquila", TRANQUILO)
+            put("enfoque", TRANQUILO)
+            put("relajado", TRANQUILO)
+            put("relajante", TRANQUILO)
+            put("chill", TRANQUILO)
+            put("calma", TRANQUILO)
+            put("focus", TRANQUILO)
+            put("ambient", TRANQUILO)
+
+            put("fiesta", FIESTA)
+            put("bailable", FIESTA)
+            put("alegre", FIESTA)
+            put("party", FIESTA)
+            put("dance", FIESTA)
+
+            put("energia", ENERGIA)
+            put("potencia", ENERGIA)
+            put("energetico", ENERGIA)
+            put("energetica", ENERGIA)
+            put("intenso", ENERGIA)
+            put("intensa", ENERGIA)
+            put("energy", ENERGIA)
+            put("power", ENERGIA)
+        }
+
         fun fromId(id: String): Mood? = byId[id.trim().lowercase()]
+
+        /** Acepta IDs, etiquetas completas y alias en español/inglés (usado por BulkTextParser). */
+        fun parse(raw: String): Mood? {
+            val n = TextNorm.normalize(raw)
+            if (n.isEmpty()) return null
+            byId[n]?.let { return it }
+            aliases[n]?.let { return it }
+            // Soporta formas con barra ("Melancólico/Triste", "Fiesta/Bailable") con o sin espacios.
+            val spaced = n.replace("/", " / ").replace(Regex("\\s+"), " ").trim()
+            return aliases[spaced]
+        }
     }
 }
 
 /**
  * Motor conservador de Estado de ánimo (100 % local y sin IA):
- *  1. Corrección manual siempre manda (`DataSource.MANUAL`).
+ *  1. Corrección manual siempre manda (`DataSource.MANUAL`) y nunca se sobrescribe.
  *  2. Palabras clave explícitas en etiquetas del archivo (`DataSource.TAG`).
- *  3. Reglas por género + subgénero + pistas de MusicBrainz/Wikidata (`DataSource.RULES`).
- *  4. Si no hay señal clara, devuelve lista vacía (nunca inventa).
+ *  3. Reglas por subgénero + género principal (`DataSource.RULES`).
+ *  4. Etiquetas crudas cacheadas de MusicBrainz / Deezer / iTunes / Wikidata (`DataSource.RULES`).
+ *  5. Si no hay señal clara, devuelve lista vacía (nunca inventa).
  */
 object MoodClassifier {
 
     private val tagKeywords: List<Pair<Mood, Set<String>>> = listOf(
         Mood.MELANCOLICO to setOf(
             "triste", "melancolico", "melancolica", "sad", "melancholic", "melancholy",
-            "doom metal", "gothic metal", "emo", "shoegaze", "yaravi", "nostalgico", "nostalgica",
+            "doom metal", "doom", "gothic metal", "emo", "shoegaze", "yaravi", "nostalgico", "nostalgica",
         ),
         Mood.ROMANTICO to setOf(
             "romantico", "romantica", "romantic", "balada romantica", "cumbia romantica",
-            "salsa romantica", "vallenato romantico", "love songs", "amor",
+            "salsa romantica", "vallenato romantico", "love songs", "amor", "ballad", "soft rock",
         ),
         Mood.TRANQUILO to setOf(
             "tranquilo", "tranquila", "enfoque", "chill", "chillout", "ambient", "lo-fi", "lofi",
             "relax", "relajante", "study", "focus", "new age", "acoustic", "acustico", "instrumental",
         ),
         Mood.FIESTA to setOf(
-            "fiesta", "bailable", "party", "club", "dance", "eurodance", "disco", "cumbia", "merengue",
+            "fiesta", "bailable", "party", "club", "dance", "eurodance", "disco", "euro-disco", "eurodisco",
         ),
         Mood.ENERGIA to setOf(
             "energia", "potencia", "workout", "gym", "aggressive", "brutal", "thrash", "hardcore",
-            "metal", "punk", "hard rock",
         ),
     )
 
@@ -95,12 +154,48 @@ object MoodClassifier {
         "jazz" to listOf(Mood.TRANQUILO),
     )
 
-    /** Palabras en etiquetas externas (MusicBrainz / Wikidata) que aportan señal clara de ambiente. */
+    /**
+     * Etiquetas crudas cacheadas de MusicBrainz / Deezer / iTunes / Wikidata (Fase 6):
+     * Evalúa frases exactas y palabras clave inequívocas dentro de etiquetas compuestas (ej. "Euro-Disco", "Rock/Soft Rock").
+     */
     private val externalMoodKeywords: List<Pair<Mood, Set<String>>> = listOf(
-        Mood.MELANCOLICO to setOf("doom metal", "gothic metal", "gothic rock", "emo", "shoegaze", "slowcore", "sadcore", "yaravi", "blues", "tango"),
-        Mood.TRANQUILO to setOf("ambient", "chillout", "chillwave", "downtempo", "lo-fi", "lofi", "new age", "classical", "soundtrack", "instrumental"),
-        Mood.ROMANTICO to setOf("ballad", "balada", "bolero", "romantic", "salsa romantica", "cumbia romantica"),
+        Mood.MELANCOLICO to setOf(
+            "sad", "melancholic", "melancholy", "melancolico", "triste", "doom", "doom metal",
+            "gothic", "gothic metal", "gothic rock", "emo", "shoegaze", "slowcore", "sadcore",
+            "darkwave", "yaravi", "blues", "tango", "fado", "post-punk", "post punk",
+        ),
+        Mood.ROMANTICO to setOf(
+            "ballad", "power ballad", "rock ballad", "pop ballad", "balada", "baladas",
+            "bolero", "boleros", "soft rock", "adult contemporary", "romantic", "romantico",
+            "romantica", "love song", "love songs", "salsa romantica", "cumbia romantica",
+            "bachata", "quiet storm", "soul",
+        ),
+        Mood.TRANQUILO to setOf(
+            "ambient", "instrumental", "soundtrack", "film score", "score", "classical", "clasica",
+            "musica clasica", "chill", "chillout", "chillwave", "downtempo", "lo-fi", "lofi",
+            "new age", "acoustic", "easy listening", "lounge", "bossa nova", "smooth jazz",
+            "orchestral", "piano", "meditation", "relax",
+        ),
+        Mood.FIESTA to setOf(
+            "dance", "disco", "euro-disco", "eurodisco", "euro disco", "eurodance", "italo-disco",
+            "italo disco", "hi-nrg", "club", "party", "house", "edm", "electropop", "dance pop",
+            "dance-pop", "cumbia", "merengue", "salsa", "timba", "reggaeton", "regueton", "soca",
+            "samba", "festejo", "guaracha", "mambo", "cha cha cha",
+        ),
+        Mood.ENERGIA to setOf(
+            "metal", "heavy metal", "thrash", "thrash metal", "death metal", "black metal",
+            "brutal death", "nu metal", "nu-metal", "metalcore", "power metal", "speed metal",
+            "groove metal", "hard rock", "punk", "punk rock", "pop punk", "hardcore",
+            "hardcore punk", "industrial", "industrial metal", "stoner rock", "grunge",
+        ),
     )
+
+    private val externalPhraseMatchers: List<Pair<Mood, List<Regex>>> = externalMoodKeywords.map { (mood, kws) ->
+        mood to kws.map { kw ->
+            val norm = kw.replace('-', ' ')
+            Regex("""(?:^|[\s/\-_])${Regex.escape(norm)}(?:$|[\s/\-_])""")
+        }
+    }
 
     fun classify(
         manualMoods: List<String>,
@@ -110,7 +205,7 @@ object MoodClassifier {
         externalGenreTags: List<String> = emptyList(),
         language: String? = null,
     ): List<SourcedValue<String>> {
-        // 1. Corrección manual siempre manda.
+        // 1. Corrección manual siempre manda (nunca se sobrescribe).
         val validManual = manualMoods.mapNotNull { Mood.fromId(it)?.id }.distinct()
         if (validManual.isNotEmpty()) {
             return validManual.map { SourcedValue(it, DataSource.MANUAL) }
@@ -122,11 +217,13 @@ object MoodClassifier {
         }
 
         // 2. Señales explícitas en etiquetas del archivo (DataSource.TAG).
-        val normFileTags = fileTagGenres.flatMap { it.split(';', ',') }.map(TextNorm::normalize).filter { it.isNotEmpty() }
+        val normFileTags = fileTagGenres
+            .flatMap { it.split(';', ',', '/') }
+            .map(TextNorm::normalize)
+            .filter { it.isNotEmpty() }
         for (t in normFileTags) {
             for ((mood, kws) in tagKeywords) {
-                // Solo asignamos desde TAG si la palabra clave es una señal de ánimo directa (evitando duplicar meros géneros).
-                if (t in kws && t !in setOf("cumbia", "merengue", "metal", "punk", "hard rock")) {
+                if (t in kws) {
                     put(mood, DataSource.TAG)
                 }
             }
@@ -143,7 +240,6 @@ object MoodClassifier {
 
         // 4. Reglas por género principal.
         for (g in genres) {
-            // Para Cumbia/Salsa sin subgénero romántico explícito, no pisamos con fiesta si ya es romántica.
             if (g == "cumbia" && "cumbia_romantica" !in subgenres && Mood.ROMANTICO.id !in out && !subMatched) {
                 put(Mood.FIESTA, DataSource.RULES)
             } else if (g == "salsa" && "salsa_romantica" !in subgenres && Mood.ROMANTICO.id !in out && !subMatched) {
@@ -153,11 +249,19 @@ object MoodClassifier {
             }
         }
 
-        // 5. Pistas de etiquetas de MusicBrainz / Wikidata (ej. doom metal, gothic, ambient, emo).
-        val normExt = externalGenreTags.map(TextNorm::normalize).filter { it.isNotEmpty() }
-        for (t in normExt) {
-            for ((mood, kws) in externalMoodKeywords) {
-                if (t in kws) put(mood, DataSource.RULES)
+        // 5. Etiquetas crudas cacheadas de MusicBrainz / Deezer / iTunes / Wikidata (DataSource.RULES).
+        val normExtTokens = externalGenreTags
+            .flatMap { it.split(';', ',', '/') }
+            .map { TextNorm.normalize(it).replace('-', ' ').replace(Regex("\\s+"), " ").trim() }
+            .filter { it.isNotEmpty() }
+        for (token in normExtTokens) {
+            // Respetamos cumbia/salsa romántica para no añadir fiesta si el tag solo dice "cumbia"/"salsa".
+            val skipFiestaForRomantic = (Mood.ROMANTICO.id in out) && token in setOf("cumbia", "salsa")
+            for ((mood, regexes) in externalPhraseMatchers) {
+                if (mood == Mood.FIESTA && skipFiestaForRomantic) continue
+                if (regexes.any { it.containsMatchIn(token) }) {
+                    put(mood, DataSource.RULES)
+                }
             }
         }
 
