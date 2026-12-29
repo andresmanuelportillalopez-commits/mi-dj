@@ -102,8 +102,8 @@ class PlayerConnection(private val context: Context, scope: CoroutineScope) {
     fun play(tracks: List<TrackEntity>, startIndex: Int = 0, shuffle: Boolean = false) {
         val c = controller ?: return
         if (tracks.isEmpty()) return
-        c.shuffleModeEnabled = shuffle
         val start = if (shuffle) tracks.indices.random() else startIndex.coerceIn(tracks.indices)
+        c.shuffleModeEnabled = shuffle
         c.setMediaItems(tracks.map { it.toMediaItem() }, start, 0L)
         c.prepare()
         c.play()

@@ -28,6 +28,7 @@ object FilterEngine {
             .map { it.value }.toSet() + filter.excludeGenres
         val exclSubgenres = filter.excludeSubgenres
         val freeText = filter.freeText?.let(TextNorm::normalize)?.takeIf { it.isNotBlank() }
+        val yearParsed = if (filter.yearExpression.isNotBlank()) YearRangeParser.parse(filter.yearExpression) else null
 
         return tracks.filter { t ->
             // 1. Exclusiones (persistentes + "sin ...")
@@ -54,6 +55,12 @@ object FilterEngine {
                 if (!ok) return@filter false
             }
 
+            // 4b. Artistas (OR entre artistas seleccionados, AND con los demás filtros)
+            if (filter.artists.isNotEmpty()) {
+                val ok = filter.artists.any { a -> a in t.allArtistsNormalized }
+                if (!ok) return@filter false
+            }
+
             // 5. País (OR dentro de la fila; solo si confirmado)
             if (filter.countries.isNotEmpty()) {
                 if (t.country == null || t.country !in filter.countries) return@filter false
@@ -67,6 +74,11 @@ object FilterEngine {
             // 7. Década (OR dentro de la fila)
             if (filter.decades.isNotEmpty()) {
                 if (t.decade == null || t.decade !in filter.decades) return@filter false
+            }
+
+            // 7b. Años exactos / rangos tipo impresora (ej. 1985; 1990-1998)
+            if (yearParsed != null && yearParsed.isValid && !yearParsed.isEmpty) {
+                if (!yearParsed.matches(t.year)) return@filter false
             }
 
             // 8. Origen / Por revisar (OR dentro de la fila)

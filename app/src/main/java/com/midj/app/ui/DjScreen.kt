@@ -38,13 +38,16 @@ import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
+import androidx.compose.material3.AssistChipDefaults
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
@@ -53,6 +56,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.InputChip
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
@@ -75,6 +79,7 @@ import com.midj.app.data.SourcedJson
 import com.midj.app.data.TrackEntity
 import com.midj.app.data.TrackWithClass
 import com.midj.core.Taxonomy
+import com.midj.core.TextNorm
 import com.midj.core.classify.Countries
 import com.midj.core.classify.Languages
 import com.midj.core.classify.Mood
@@ -83,9 +88,10 @@ import com.midj.core.filter.ExclusionType
 import com.midj.core.filter.FacetItem
 
 /**
- * Pantalla principal «Mi DJ» (Fases 5 y 6 — 100 % sin conexión):
- * Mapa conceptual de 3 niveles con filtros facetados en vivo, CERO chips muertos y claves
- * estables por ID en LazyRow para evitar parpadeos en pantalla AMOLED al tocar rápido.
+ * Pantalla principal «Mi DJ» (v1.1 — 100 % sin conexión):
+ *  - Modo inteligente limpio (por defecto) o Modo avanzado (todas las filas abiertas desde el inicio).
+ *  - Fila dinámica de «Artistas» (top 20 chips + «+ Ver todos (N)» con ModalBottomSheet buscable).
+ *  - Cero chips vacíos, lógica OR dentro de cada fila / AND entre filas y LazyRow sin parpadeo.
  */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -96,6 +102,7 @@ fun DjScreen(
     onOpenTrackClassify: (Long) -> Unit,
     onRequestExclude: (TrackEntity) -> Unit,
 ) {
+    val s = LocalAppStrings.current
     val query by vm.djQuery.collectAsState()
     val chips by vm.djChips.collectAsState()
     val effective by vm.djEffectiveFilter.collectAsState()
@@ -103,21 +110,28 @@ fun DjScreen(
     val filtered by vm.djFilteredTracks.collectAsState()
     val exclusions by vm.exclusions.collectAsState()
     val savedLists by vm.savedLists.collectAsState()
+    val appearance by vm.appearance.collectAsState()
+    val sortConfig by vm.sortConfig.collectAsState()
     val playerState by vm.player.state.collectAsState()
     val currentId = playerState.queue.getOrNull(playerState.currentIndex)?.mediaId
 
-    var showLevel3 by rememberSaveable { mutableStateOf(false) }
+    var manualExpandLevel3 by rememberSaveable { mutableStateOf(false) }
+    val showLevel3 = appearance.advancedFiltersDefault || manualExpandLevel3
     var showSaveDialog by remember { mutableStateOf(false) }
+    var showArtistsSheet by remember { mutableStateOf(false) }
+    var showRadialWheel by remember { mutableStateOf(false) }
+    var showSortSheet by remember { mutableStateOf(false) }
 
-    val level3ActiveCount = chips.countries.size + chips.languages.size + chips.decades.size + chips.origins.size
+    val level3ActiveCount = chips.countries.size + chips.languages.size + chips.decades.size +
+        (if (chips.yearExpression.isNotBlank()) 1 else 0) + chips.origins.size
 
     Column(Modifier.fillMaxSize()) {
         TopAppBar(
             title = {
                 Column {
-                    Text("Mi DJ")
+                    Text(s.navDj)
                     Text(
-                        "${filtered.size} canciones exactas",
+                        "${filtered.size} ${s.exactTracksSuffix}",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.primary,
                     )
@@ -125,14 +139,14 @@ fun DjScreen(
             },
             actions = {
                 if (!effective.isEmpty) {
-                    IconButton(onClick = { showSaveDialog = true }, modifier = Modifier.size(52.dp)) {
-                        Icon(Icons.Filled.BookmarkAdd, "Guardar lista")
+                    IconButton(onClick = { showSaveDialog = true }, modifier = Modifier.size(48.dp)) {
+                        Icon(MiDjIcons.SavePlaylist, "Guardar lista", tint = MaterialTheme.colorScheme.primary)
                     }
-                    IconButton(onClick = vm::clearDjFilters, modifier = Modifier.size(52.dp)) {
-                        Icon(Icons.Filled.Clear, "Limpiar filtros")
+                    IconButton(onClick = vm::clearDjFilters, modifier = Modifier.size(48.dp)) {
+                        Icon(MiDjIcons.ClearFilters, s.clear, tint = MaterialTheme.colorScheme.onSurface)
                     }
                 }
-                IconButton(onClick = onOpenExclusions, modifier = Modifier.size(52.dp)) {
+                IconButton(onClick = onOpenExclusions, modifier = Modifier.size(48.dp)) {
                     BadgedBox(badge = {
                         if (exclusions.isNotEmpty()) Badge { Text("${exclusions.size}") }
                     }) {
@@ -143,31 +157,45 @@ fun DjScreen(
         )
 
         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 20.dp)) {
-            // Barra de orden por texto y voz (100% sin conexión)
+            // Barra de orden por texto, voz y botón destacado «Rueda DJ» (100% sin conexión)
             item(key = "dj_query_bar") {
-                Row(
-                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                Column(
+                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    OutlinedTextField(
-                        value = query,
-                        onValueChange = { vm.djQuery.value = it },
-                        placeholder = { Text("Ej.: rock triste, música romántica sin bachata") },
-                        trailingIcon = {
-                            if (query.isNotEmpty()) {
-                                IconButton(onClick = { vm.djQuery.value = "" }) {
-                                    Icon(Icons.Filled.Close, "Borrar orden")
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedTextField(
+                            value = query,
+                            onValueChange = { vm.djQuery.value = it },
+                            placeholder = { Text(s.queryPlaceholder) },
+                            trailingIcon = {
+                                if (query.isNotEmpty()) {
+                                    IconButton(onClick = { vm.djQuery.value = "" }) {
+                                        Icon(Icons.Filled.Close, s.clear)
+                                    }
                                 }
-                            }
-                        },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f),
-                    )
-                    IconButton(onClick = onVoiceInput, modifier = Modifier.size(56.dp)) {
-                        Icon(Icons.Filled.Mic, "Orden por voz", tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(30.dp))
+                            },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                        )
+                        IconButton(onClick = onVoiceInput, modifier = Modifier.size(50.dp)) {
+                            Icon(Icons.Filled.Mic, "Orden por voz", tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(28.dp))
+                        }
                     }
+
+                    // Botón destacado «Rueda DJ» (tocar o mantener presionado abre la rueda radial en cascada)
+                    ActionPillButton(
+                        text = s.radialWheelBtn,
+                        icon = MiDjIcons.RadialWheel,
+                        active = showRadialWheel,
+                        onClick = { showRadialWheel = true },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                 }
             }
 
@@ -176,7 +204,7 @@ fun DjScreen(
                 item(key = "dj_saved_lists") {
                     Column(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
                         Text(
-                            "Listas guardadas",
+                            s.savedLists,
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(horizontal = 16.dp),
@@ -204,16 +232,16 @@ fun DjScreen(
                 }
             }
 
-            // ---------- MAPA CONCEPTUAL DE 3 NIVELES (facetado, cero chips vacíos, sin parpadeo) ----------
+            // ---------- MAPA DE FILTROS FACETADOS (Modo inteligente / Modo avanzado + Artistas) ----------
             item(key = "dj_facets_panel") {
                 Column(
                     Modifier.fillMaxWidth().padding(vertical = 4.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    // NIVEL 1a: Estado de ánimo (puerta de entrada)
+                    // NIVEL 1a: Estado de ánimo
                     if (facets.moods.isNotEmpty()) {
                         Text(
-                            "Estado de ánimo",
+                            s.moodLabel,
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(horizontal = 16.dp),
@@ -225,10 +253,10 @@ fun DjScreen(
                         )
                     }
 
-                    // NIVEL 1b: Géneros principales (puerta de entrada)
+                    // NIVEL 1b: Géneros principales
                     if (facets.genres.isNotEmpty()) {
                         Text(
-                            "Género",
+                            s.genreLabel,
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(horizontal = 16.dp),
@@ -240,10 +268,10 @@ fun DjScreen(
                         )
                     }
 
-                    // NIVEL 2: Subgéneros contextuales (solo visible si hay 1 o más géneros seleccionados)
+                    // NIVEL 2: Subgéneros contextuales (si hay 1+ géneros marcados O Modo avanzado)
                     if (facets.subgenres.isNotEmpty()) {
                         Text(
-                            "Subgénero",
+                            s.subgenreLabel,
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.primary,
                             modifier = Modifier.padding(horizontal = 16.dp),
@@ -255,36 +283,66 @@ fun DjScreen(
                         )
                     }
 
-                    // NIVEL 3: Refinamiento fino plegable (País, Idioma, Década, Origen)
+                    // FILA DINÁMICA DE ARTISTAS (top 20 + «+ Ver todos (N)» → ModalBottomSheet)
+                    if (facets.artists.isNotEmpty()) {
+                        val selectedCount = chips.artists.size
+                        val artistHeader = if (selectedCount > 0) "${s.artistsLabel}${s.activeSuffix(selectedCount)}"
+                        else s.artistsLabel
+                        Text(
+                            artistHeader,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = if (selectedCount > 0) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 16.dp),
+                        )
+                        // Prioriza artistas ya seleccionados al frente, seguido de los top 20 por cantidad de canciones
+                        val topArtists = remember(facets.artists, chips.artists) {
+                            val selectedFirst = facets.artists.filter { it.value in chips.artists }
+                            val remaining = facets.artists.filter { it.value !in chips.artists }
+                            (selectedFirst + remaining).take(20)
+                        }
+                        ArtistFacetChipRow(
+                            visibleItems = topArtists,
+                            totalCount = facets.artists.size,
+                            isSelected = { it in chips.artists },
+                            onToggle = vm::toggleArtistChip,
+                            seeAllLabel = s.seeAllArtists(facets.artists.size),
+                            onSeeAll = { showArtistsSheet = true },
+                        )
+                    }
+
+                    // NIVEL 3: País, Idioma, Década, Origen (desplegado automáticamente en Modo avanzado)
                     val hasAnyLevel3 = facets.countries.isNotEmpty() || facets.languages.isNotEmpty() ||
                         facets.decades.isNotEmpty() || facets.origins.isNotEmpty()
                     if (hasAnyLevel3) {
-                        Row(
-                            Modifier
-                                .fillMaxWidth()
-                                .clickable { showLevel3 = !showLevel3 }
-                                .padding(horizontal = 16.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            val badgeSuffix = if (level3ActiveCount > 0) " · $level3ActiveCount activos" else ""
-                            Text(
-                                if (showLevel3) "Ocultar más filtros$badgeSuffix"
-                                else "Más filtros (País, Idioma, Década, Origen)$badgeSuffix",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.secondary,
-                                modifier = Modifier.weight(1f),
-                            )
-                            Icon(
-                                if (showLevel3) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
-                                null,
-                                tint = MaterialTheme.colorScheme.secondary,
-                            )
+                        if (!appearance.advancedFiltersDefault) {
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clickable { manualExpandLevel3 = !manualExpandLevel3 }
+                                    .padding(horizontal = 16.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                val badgeSuffix = if (level3ActiveCount > 0) s.activeSuffix(level3ActiveCount) else ""
+                                Text(
+                                    if (showLevel3) "${s.hideMoreFilters}$badgeSuffix"
+                                    else "${s.moreFilters}$badgeSuffix",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.secondary,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Icon(
+                                    if (showLevel3) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                                    null,
+                                    tint = MaterialTheme.colorScheme.secondary,
+                                )
+                            }
                         }
 
                         if (showLevel3) {
                             if (facets.countries.isNotEmpty()) {
                                 Text(
-                                    "País",
+                                    s.countryLabel,
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     modifier = Modifier.padding(horizontal = 16.dp),
@@ -297,7 +355,7 @@ fun DjScreen(
                             }
                             if (facets.languages.isNotEmpty()) {
                                 Text(
-                                    "Idioma",
+                                    s.languageLabel,
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     modifier = Modifier.padding(horizontal = 16.dp),
@@ -308,22 +366,22 @@ fun DjScreen(
                                     onToggle = vm::toggleLanguageChip,
                                 )
                             }
-                            if (facets.decades.isNotEmpty()) {
-                                Text(
-                                    "Década",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.padding(horizontal = 16.dp),
-                                )
-                                FacetChipRow(
-                                    items = facets.decades,
-                                    isSelected = { it in chips.decades },
-                                    onToggle = vm::toggleDecadeChip,
+                            if (facets.decades.isNotEmpty() || facets.minYear != null) {
+                                EraYearControlCard(
+                                    yearExpression = chips.yearExpression,
+                                    onYearExpressionChange = vm::setYearExpression,
+                                    minYear = facets.minYear,
+                                    maxYear = facets.maxYear,
+                                    decades = facets.decades,
+                                    selectedDecades = chips.decades,
+                                    onToggleDecade = vm::toggleDecadeChip,
+                                    matchedTrackCount = filtered.size,
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
                                 )
                             }
                             if (facets.origins.isNotEmpty()) {
                                 Text(
-                                    "Origen",
+                                    s.originLabel,
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     modifier = Modifier.padding(horizontal = 16.dp),
@@ -339,16 +397,25 @@ fun DjScreen(
                 }
             }
 
-            // Resumen de cómo se interpretó la orden (si hay texto o exclusiones inline)
-            if (query.isNotBlank() || effective.excludeArtists.isNotEmpty() || effective.excludeGenres.isNotEmpty()) {
-                item {
+            // Resumen de cómo se interpretó la orden (si hay texto, años o exclusiones inline)
+            if (query.isNotBlank() || effective.yearExpression.isNotBlank() ||
+                effective.excludeArtists.isNotEmpty() || effective.excludeGenres.isNotEmpty()
+            ) {
+                item(key = "dj_query_summary") {
+                    val artistLabelByNorm = remember(facets.artists) {
+                        facets.artists.associate { it.value to it.label }
+                    }
                     val summaryParts = buildList {
-                        effective.moods.forEach { add("Ánimo: ${Mood.fromId(it)?.label ?: it}") }
-                        effective.genres.forEach { add("Género: ${Taxonomy.genre(it)?.name ?: it}") }
-                        effective.subgenres.forEach { add("Subgénero: ${Taxonomy.subgenreName(it) ?: it}") }
-                        effective.countries.forEach { add("País: ${Countries.name(it) ?: it}") }
-                        effective.languages.forEach { add("Idioma: ${Languages.name(it) ?: it}") }
-                        effective.decades.forEach { add("Década: ${it}s") }
+                        effective.moods.forEach { add("${s.moodLabel}: ${Mood.fromId(it)?.label ?: it}") }
+                        effective.genres.forEach { add("${s.genreLabel}: ${Taxonomy.genre(it)?.name ?: it}") }
+                        effective.subgenres.forEach { add("${s.subgenreLabel}: ${Taxonomy.subgenreName(it) ?: it}") }
+                        effective.artists.forEach { add("${s.artistsLabel}: ${artistLabelByNorm[it] ?: it}") }
+                        effective.countries.forEach { add("${s.countryLabel}: ${Countries.name(it) ?: it}") }
+                        effective.languages.forEach { add("${s.languageLabel}: ${Languages.name(it) ?: it}") }
+                        effective.decades.forEach { add("${s.decadeLabel}: ${it}s") }
+                        if (effective.yearExpression.isNotBlank()) {
+                            add("${s.eraYearLabel}: ${effective.yearExpression}")
+                        }
                         effective.origins.forEach { add(it.label) }
                         effective.excludeArtists.forEach { add("Sin artista: $it") }
                         effective.excludeGenres.forEach { add("Sin género: ${Taxonomy.genre(it)?.name ?: it}") }
@@ -368,18 +435,20 @@ fun DjScreen(
                 }
             }
 
-            // Botones Reproducir / Aleatorio o aviso de 0 resultados (NUNCA rellena)
+            // Botones Reproducir / Aleatorio + Botón independiente «Ordenar / Agrupar»
             if (filtered.isEmpty()) {
-                item {
+                item(key = "dj_empty_card") {
                     Card(
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
                         modifier = Modifier.fillMaxWidth().padding(16.dp),
                     ) {
                         Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            val label = query.trim().ifEmpty { "los filtros seleccionados" }
-                            Text("No hay canciones para «$label»", style = MaterialTheme.typography.titleMedium)
+                            val label = query.trim().ifEmpty {
+                                if (s.isEnglish) "selected filters" else "los filtros seleccionados"
+                            }
+                            Text(s.noMatchesTitle(label), style = MaterialTheme.typography.titleMedium)
                             Text(
-                                "Mi DJ nunca rellena con canciones que no cumplen tus filtros exactos. Ajusta los chips, revisa tus exclusiones o clasifica más canciones.",
+                                s.noMatchesBody,
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -387,20 +456,82 @@ fun DjScreen(
                     }
                 }
             } else {
-                item {
+                item(key = "dj_play_actions") {
                     val entities = remember(filtered) { filtered.map { it.track } }
-                    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        BigButton("Reproducir (${entities.size})", Icons.Filled.PlayArrow,
-                            onClick = { vm.player.play(entities, 0) }, modifier = Modifier.weight(1f))
-                        BigButton("Aleatorio", Icons.Filled.Shuffle,
-                            onClick = { vm.player.play(entities, 0, shuffle = true) },
-                            modifier = Modifier.weight(0.8f), tonal = true)
+                    val sortFieldLabel = if (s.isEnglish) sortConfig.field.labelEn else sortConfig.field.labelEs
+                    val dirArrow = if (sortConfig.field == com.midj.core.filter.TrackSortField.SHUFFLE) ""
+                    else if (sortConfig.direction == com.midj.core.filter.SortDirection.ASC) " ↑" else " ↓"
+
+                    Column(
+                        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            BigButton(
+                                s.playCount(entities.size),
+                                MiDjIcons.PlayMinimal,
+                                onClick = { vm.player.play(entities, 0) },
+                                modifier = Modifier.weight(1.1f),
+                            )
+                            BigButton(
+                                s.shuffle,
+                                Icons.Filled.Shuffle,
+                                onClick = { vm.player.play(entities, 0, shuffle = true) },
+                                modifier = Modifier.weight(0.85f),
+                                tonal = true,
+                            )
+                        }
+                        // Encabezado de resultados + botón independiente de Ordenar y Agrupar
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                "${entities.size} ${s.exactTracksSuffix}",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            ActionPillButton(
+                                text = "${s.sortGroupBtn} · $sortFieldLabel$dirArrow",
+                                icon = MiDjIcons.SortGroup,
+                                active = sortConfig.field != com.midj.core.filter.TrackSortField.TITLE ||
+                                    sortConfig.direction != com.midj.core.filter.SortDirection.ASC,
+                                onClick = { showSortSheet = true },
+                            )
+                        }
                     }
                 }
 
+                val showArtistDividers = sortConfig.field == com.midj.core.filter.TrackSortField.ARTIST &&
+                    sortConfig.showArtistHeaders
                 itemsIndexed(filtered, key = { _, twc -> twc.track.id }) { idx, twc ->
-                    val meta = remember(twc.genresJson, twc.subgenresJson, twc.moodsJson, twc.clsCountry, twc.clsDecade) {
+                    if (showArtistDividers) {
+                        val currNorm = TextNorm.normalize(twc.track.artistDisplay)
+                        val prevNorm = filtered.getOrNull(idx - 1)?.let { TextNorm.normalize(it.track.artistDisplay) }
+                        if (currNorm != prevNorm) {
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    twc.track.artistDisplay,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        }
+                    }
+
+                    val meta = remember(twc.genresJson, twc.subgenresJson, twc.moodsJson, twc.clsCountry, twc.clsDecade, twc.track.year) {
                         val gs = SourcedJson.decode(twc.genresJson).map { Taxonomy.genre(it.value)?.name ?: it.value }
                         val ss = SourcedJson.decode(twc.subgenresJson).map { Taxonomy.subgenreName(it.value) ?: it.value }
                         val ms = SourcedJson.decode(twc.moodsJson).mapNotNull { Mood.fromId(it.value)?.label }
@@ -409,7 +540,8 @@ fun DjScreen(
                             else if (gs.isNotEmpty()) add(gs.joinToString(", "))
                             if (ms.isNotEmpty()) add(ms.first())
                             twc.clsCountry?.let { add(Countries.name(it) ?: it) }
-                            twc.clsDecade?.let { add("${it}s") }
+                            val yr = twc.track.year?.toString() ?: twc.clsDecade?.let { "${it}s" }
+                            if (yr != null) add(yr)
                         }.joinToString(" · ").ifEmpty { null }
                     }
                     TrackRow(
@@ -426,6 +558,48 @@ fun DjScreen(
                 }
             }
         }
+    }
+
+    if (showRadialWheel) {
+        RadialFilterOverlay(
+            chips = chips,
+            facets = facets,
+            filteredCount = filtered.size,
+            onToggleMood = vm::toggleMoodChip,
+            onToggleGenre = vm::toggleGenreChip,
+            onToggleCountry = vm::toggleCountryChip,
+            onToggleLanguage = vm::toggleLanguageChip,
+            onToggleDecade = vm::toggleDecadeChip,
+            onYearExpressionChange = vm::setYearExpression,
+            onClearAll = vm::clearDjFilters,
+            onPlayNow = {
+                val entities = filtered.map { it.track }
+                if (entities.isNotEmpty()) vm.player.play(entities, 0)
+                showRadialWheel = false
+            },
+            onDismiss = { showRadialWheel = false },
+        )
+    }
+
+    if (showSortSheet) {
+        SortGroupBottomSheet(
+            config = sortConfig,
+            onSelectField = vm::setSortField,
+            onToggleDirection = vm::toggleSortDirection,
+            onSetShowArtistHeaders = vm::setShowArtistHeaders,
+            onReshuffle = vm::reshuffleSortOrder,
+            onDismiss = { showSortSheet = false },
+        )
+    }
+
+    if (showArtistsSheet) {
+        ArtistsPickerBottomSheet(
+            artists = facets.artists,
+            selected = chips.artists,
+            onToggle = vm::toggleArtistChip,
+            onClearAll = { vm.setSelectedArtists(emptySet()) },
+            onDismiss = { showArtistsSheet = false },
+        )
     }
 
     if (showSaveDialog) {
@@ -700,4 +874,166 @@ private fun <T> FacetChipRow(
         }
     }
 }
+
+@Composable
+private fun ArtistFacetChipRow(
+    visibleItems: List<FacetItem<String>>,
+    totalCount: Int,
+    isSelected: (String) -> Boolean,
+    onToggle: (String) -> Unit,
+    seeAllLabel: String,
+    onSeeAll: () -> Unit,
+) {
+    val chipColors = FilterChipDefaults.filterChipColors(
+        containerColor = MaterialTheme.colorScheme.surfaceContainer,
+        labelColor = MaterialTheme.colorScheme.onSurface,
+        selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+        selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer,
+        selectedLeadingIconColor = MaterialTheme.colorScheme.onPrimaryContainer,
+    )
+    LazyRow(
+        modifier = Modifier.fillMaxWidth(),
+        contentPadding = PaddingValues(horizontal = 16.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        items(visibleItems, key = { "art_${it.value}" }) { item ->
+            val selected = isSelected(item.value)
+            FilterChip(
+                selected = selected,
+                onClick = { onToggle(item.value) },
+                colors = chipColors,
+                border = FilterChipDefaults.filterChipBorder(
+                    enabled = true,
+                    selected = selected,
+                    borderColor = MaterialTheme.colorScheme.outlineVariant,
+                    selectedBorderColor = MaterialTheme.colorScheme.primary,
+                ),
+                label = { Text("${item.label} (${item.count})") },
+            )
+        }
+        if (totalCount > visibleItems.size) {
+            item(key = "art_see_all") {
+                AssistChip(
+                    onClick = onSeeAll,
+                    label = { Text(seeAllLabel) },
+                    colors = AssistChipDefaults.assistChipColors(
+                        containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                        labelColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                    ),
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ArtistsPickerBottomSheet(
+    artists: List<FacetItem<String>>,
+    selected: Set<String>,
+    onToggle: (String) -> Unit,
+    onClearAll: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val s = LocalAppStrings.current
+    var search by remember { mutableStateOf("") }
+    val filteredArtists = remember(artists, search) {
+        val normQ = TextNorm.normalize(search)
+        if (normQ.isEmpty()) artists
+        else artists.filter {
+            TextNorm.normalize(it.label).contains(normQ) || it.value.contains(normQ)
+        }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.surfaceContainer,
+    ) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        "${s.artistsLabel} (${artists.size})",
+                        style = MaterialTheme.typography.titleMedium,
+                    )
+                    if (selected.isNotEmpty()) {
+                        Text(
+                            s.selectedCount(selected.size),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (selected.isNotEmpty()) {
+                        TextButton(onClick = onClearAll) { Text(s.clear) }
+                    }
+                    TextButton(onClick = onDismiss) { Text(s.apply) }
+                }
+            }
+
+            OutlinedTextField(
+                value = search,
+                onValueChange = { search = it },
+                placeholder = { Text(s.searchArtistHint) },
+                leadingIcon = { Icon(Icons.Filled.Search, null) },
+                trailingIcon = {
+                    if (search.isNotEmpty()) {
+                        IconButton(onClick = { search = "" }) {
+                            Icon(Icons.Filled.Close, s.clear)
+                        }
+                    }
+                },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            LazyColumn(
+                Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 420.dp),
+            ) {
+                items(filteredArtists, key = { it.value }) { item ->
+                    val checked = item.value in selected
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clickable { onToggle(item.value) }
+                            .padding(vertical = 8.dp, horizontal = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Checkbox(checked = checked, onCheckedChange = { onToggle(item.value) })
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            item.label,
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = if (checked) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text(
+                            "(${item.count})",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                }
+            }
+        }
+    }
+}
+
 

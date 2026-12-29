@@ -8,43 +8,54 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
+import com.midj.app.data.AppFontScale
 
 val Accent = Color(0xFF20E0AE)
+val AccentCyan = Color(0xFF38D9F5)
 
-// Tema oscuro AMOLED de alto contraste (Fase 6 — v1.0).
+// Tema oscuro AMOLED puro (#000000) con superficies #0D1117 / #11161D y acentos esmeralda/cian (v1.1).
 private val colors = darkColorScheme(
     primary = Accent,
     onPrimary = Color(0xFF00241A),
-    primaryContainer = Color(0xFF0C4A3A),
-    onPrimaryContainer = Color(0xFFC8FBE9),
-    secondary = Color(0xFF8AB4F8),
-    onSecondary = Color(0xFF0B1E3A),
-    secondaryContainer = Color(0xFF1F2D42),
-    onSecondaryContainer = Color(0xFFDCE7FF),
+    primaryContainer = Color(0xFF0B3F33),
+    onPrimaryContainer = Color(0xFFCCFDF0),
+    secondary = AccentCyan,
+    onSecondary = Color(0xFF032029),
+    secondaryContainer = Color(0xFF122A36),
+    onSecondaryContainer = Color(0xFFD2F4FF),
     tertiary = Color(0xFFFFBE73),
     background = Color(0xFF000000),
-    onBackground = Color(0xFFF2F4F8),
+    onBackground = Color(0xFFF3F6FA),
     surface = Color(0xFF000000),
-    onSurface = Color(0xFFF2F4F8),
-    surfaceVariant = Color(0xFF1A1D26),
-    onSurfaceVariant = Color(0xFFB8BECB),
-    surfaceContainer = Color(0xFF101218),
-    surfaceContainerHigh = Color(0xFF171A22),
-    surfaceContainerHighest = Color(0xFF20242F),
-    outline = Color(0xFF454B5C),
-    outlineVariant = Color(0xFF282C38),
+    onSurface = Color(0xFFF3F6FA),
+    surfaceVariant = Color(0xFF141A22),
+    onSurfaceVariant = Color(0xFFB3BCCB),
+    surfaceContainer = Color(0xFF0D1117),
+    surfaceContainerHigh = Color(0xFF11161D),
+    surfaceContainerHighest = Color(0xFF19202A),
+    outline = Color(0xFF3A4454),
+    outlineVariant = Color(0xFF222A36),
     error = Color(0xFFFF6E6E),
 )
 
-private val type = Typography(
-    titleLarge = TextStyle(fontSize = 22.sp, fontWeight = FontWeight.SemiBold),
-    titleMedium = TextStyle(fontSize = 18.sp, fontWeight = FontWeight.Medium),
-    bodyLarge = TextStyle(fontSize = 17.sp),
-    bodyMedium = TextStyle(fontSize = 15.sp),
-    labelLarge = TextStyle(fontSize = 16.sp, fontWeight = FontWeight.SemiBold),
-)
+private fun scaledTypography(scale: AppFontScale): Typography {
+    val m = scale.multiplier
+    return Typography(
+        titleLarge = TextStyle(fontSize = (21f * m).sp, fontWeight = FontWeight.SemiBold),
+        titleMedium = TextStyle(fontSize = (17f * m).sp, fontWeight = FontWeight.Medium),
+        bodyLarge = TextStyle(fontSize = (15.5f * m).sp),
+        bodyMedium = TextStyle(fontSize = (14f * m).sp),
+        bodySmall = TextStyle(fontSize = (12.5f * m).sp),
+        labelLarge = TextStyle(fontSize = (15f * m).sp, fontWeight = FontWeight.SemiBold),
+        labelMedium = TextStyle(fontSize = (13f * m).sp, fontWeight = FontWeight.Medium),
+        labelSmall = TextStyle(fontSize = (11.5f * m).sp, fontWeight = FontWeight.Medium),
+    )
+}
 
 @Composable
-fun MiDjTheme(content: @Composable () -> Unit) {
-    MaterialTheme(colorScheme = colors, typography = type, content = content)
+fun MiDjTheme(
+    fontScale: AppFontScale = AppFontScale.NORMAL,
+    content: @Composable () -> Unit,
+) {
+    MaterialTheme(colorScheme = colors, typography = scaledTypography(fontScale), content = content)
 }

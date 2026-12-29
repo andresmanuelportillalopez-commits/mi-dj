@@ -4,16 +4,19 @@ import android.Manifest
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.speech.RecognizerIntent
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
@@ -24,6 +27,7 @@ import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
@@ -33,6 +37,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -57,6 +62,7 @@ import com.midj.app.ui.EqualizerScreen
 import com.midj.app.ui.ExcludeTrackDialog
 import com.midj.app.ui.ExclusionsScreen
 import com.midj.app.ui.LibraryScreen
+import com.midj.app.ui.LocalAppStrings
 import com.midj.app.ui.MainViewModel
 import com.midj.app.ui.MiniPlayer
 import com.midj.app.ui.PlayerScreen
@@ -66,23 +72,38 @@ import com.midj.app.ui.RunLogScreen
 import com.midj.app.ui.SettingsScreen
 import com.midj.app.ui.TrackClassifyScreen
 import com.midj.app.ui.TrackListDetailScreen
+import com.midj.app.ui.appStringsFor
 import com.midj.app.ui.theme.MiDjTheme
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
+        )
         setContent {
-            MiDjTheme {
-                MiDjRoot()
-            }
+            MiDjRoot()
         }
     }
 }
 
 @Composable
 private fun MiDjRoot(vm: MainViewModel = viewModel()) {
+    val appearance by vm.appearance.collectAsState()
+    val strings = remember(appearance.language) { appStringsFor(appearance.language) }
+
+    CompositionLocalProvider(LocalAppStrings provides strings) {
+        MiDjTheme(fontScale = appearance.fontScale) {
+            MiDjContent(vm = vm)
+        }
+    }
+}
+
+@Composable
+private fun MiDjContent(vm: MainViewModel) {
+    val s = LocalAppStrings.current
     val nav = rememberNavController()
     val backStack by nav.currentBackStackEntryAsState()
     val route = backStack?.destination?.route ?: "dj"
@@ -94,12 +115,11 @@ private fun MiDjRoot(vm: MainViewModel = viewModel()) {
 
     var excludeTarget by remember { mutableStateOf<TrackEntity?>(null) }
 
-    // Eventos globales (Deshacer exclusiones, avisos de análisis individual, listas guardadas)
     LaunchedEffect(Unit) {
         vm.events.collect { ev ->
             val res = snackbar.showSnackbar(
                 message = ev.message,
-                actionLabel = if (ev.undoExclusionType != null) "Deshacer" else null,
+                actionLabel = if (ev.undoExclusionType != null) (if (s.isEnglish) "Undo" else "Deshacer") else null,
                 duration = SnackbarDuration.Short,
             )
             if (res == SnackbarResult.ActionPerformed && ev.undoExclusionType != null && ev.undoExclusionValue != null) {
@@ -149,12 +169,17 @@ private fun MiDjRoot(vm: MainViewModel = viewModel()) {
     fun launchVoice() {
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "es-PE")
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, if (s.isEnglish) "en-US" else "es-PE")
             putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
-            putExtra(RecognizerIntent.EXTRA_PROMPT, "Di una orden (ej. cumbia peruana)")
+            putExtra(RecognizerIntent.EXTRA_PROMPT, s.queryPlaceholder)
         }
         runCatching { voiceLauncher.launch(intent) }.onFailure {
-            scope.launch { snackbar.showSnackbar("No hay reconocimiento de voz disponible en este teléfono.") }
+            scope.launch {
+                snackbar.showSnackbar(
+                    if (s.isEnglish) "Voice recognition is not available on this phone."
+                    else "No hay reconocimiento de voz disponible en este teléfono."
+                )
+            }
         }
     }
 
@@ -168,7 +193,9 @@ private fun MiDjRoot(vm: MainViewModel = viewModel()) {
         }
     }
 
+    // contentWindowInsets = WindowInsets(0) elimina el doble relleno superior entre Scaffold y TopAppBar.
     Scaffold(
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
         snackbarHost = { SnackbarHost(snackbar) },
         bottomBar = {
             if (showChrome) {
@@ -179,18 +206,18 @@ private fun MiDjRoot(vm: MainViewModel = viewModel()) {
                         onToggle = vm.player::togglePlay,
                         onNext = vm.player::next,
                     )
-                    NavigationBar {
+                    NavigationBar(containerColor = MaterialTheme.colorScheme.surfaceContainer) {
                         NavigationBarItem(
                             selected = route == "dj",
                             onClick = { goTop("dj") },
-                            icon = { Icon(Icons.Filled.Tune, null) },
-                            label = { Text("Mi DJ") },
+                            icon = { Icon(com.midj.app.ui.MiDjIcons.TabDj, null) },
+                            label = { Text(s.navDj) },
                         )
                         NavigationBarItem(
                             selected = route == "library" || route.startsWith("artist/") || route.startsWith("album"),
                             onClick = { goTop("library") },
-                            icon = { Icon(Icons.Filled.LibraryMusic, null) },
-                            label = { Text("Biblioteca") },
+                            icon = { Icon(com.midj.app.ui.MiDjIcons.TabLibrary, null) },
+                            label = { Text(s.navLibrary) },
                         )
                         NavigationBarItem(
                             selected = route == "review",
@@ -201,23 +228,29 @@ private fun MiDjRoot(vm: MainViewModel = viewModel()) {
                                         Badge { Text(if (reviewCount > 999) "999+" else "$reviewCount") }
                                     }
                                 }) {
-                                    Icon(Icons.Filled.Checklist, null)
+                                    Icon(com.midj.app.ui.MiDjIcons.TabReview, null)
                                 }
                             },
-                            label = { Text("Por revisar") },
+                            label = { Text(s.navReview) },
                         )
                         NavigationBarItem(
                             selected = route == "settings",
                             onClick = { goTop("settings") },
-                            icon = { Icon(Icons.Filled.Settings, null) },
-                            label = { Text("Ajustes") },
+                            icon = { Icon(com.midj.app.ui.MiDjIcons.TabSettings, null) },
+                            label = { Text(s.navSettings) },
                         )
                     }
                 }
             }
         },
     ) { pad ->
-        NavHost(nav, startDestination = "dj", modifier = Modifier.fillMaxSize().padding(pad)) {
+        NavHost(
+            nav,
+            startDestination = "dj",
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(bottom = pad.calculateBottomPadding()),
+        ) {
             composable("dj") {
                 DjScreen(
                     vm = vm,
@@ -268,8 +301,9 @@ private fun MiDjRoot(vm: MainViewModel = viewModel()) {
                 LaunchedEffect(id) { name = vm.artistName(id) }
                 val tracks by remember(id) { vm.tracksOfArtist(id) }.collectAsState(emptyList())
                 TrackListDetailScreen(
-                    title = name.ifEmpty { "Artista" },
-                    subtitle = "${tracks.size} canciones (incluye colaboraciones)",
+                    title = name.ifEmpty { s.artistsLabel },
+                    subtitle = if (s.isEnglish) "${tracks.size} tracks (includes collaborations)"
+                    else "${tracks.size} canciones (incluye colaboraciones)",
                     tracks = tracks,
                     vm = vm,
                     onBack = { nav.popBackStack() },
@@ -305,6 +339,7 @@ private fun MiDjRoot(vm: MainViewModel = viewModel()) {
                     onImportCorrections = { importCorrections.launch(arrayOf("application/json", "*/*")) },
                     onOpenBulkExport = { nav.navigate("bulk_export") },
                     onOpenBulkImport = { nav.navigate("bulk_import") },
+                    onOpenEq = { nav.navigate("eq") },
                     onOpenRunLog = { nav.navigate("run_log") },
                     onOpenExclusions = { nav.navigate("exclusions") },
                 )
@@ -325,7 +360,7 @@ private fun MiDjRoot(vm: MainViewModel = viewModel()) {
             }
             composable("player") {
                 PlayerScreen(
-                    player = vm.player,
+                    vm = vm,
                     onBack = { nav.popBackStack() },
                     onOpenQueue = { nav.navigate("queue") },
                     onOpenEq = { nav.navigate("eq") },

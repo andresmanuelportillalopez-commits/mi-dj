@@ -102,12 +102,14 @@ fun ReviewScreen(
     var showBatchArtistDialog by remember { mutableStateOf(false) }
 
     Column(Modifier.fillMaxSize()) {
+        val s = LocalAppStrings.current
         TopAppBar(
             title = {
                 Column {
-                    Text("Por revisar")
+                    Text(s.reviewTitle)
                     Text(
-                        "${reviewTracks.size} canciones · ${reviewArtists.size} artistas",
+                        if (s.isEnglish) "${reviewTracks.size} tracks · ${reviewArtists.size} artists"
+                        else "${reviewTracks.size} canciones · ${reviewArtists.size} artistas",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

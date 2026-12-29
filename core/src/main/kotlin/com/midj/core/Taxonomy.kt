@@ -106,11 +106,15 @@ object Taxonomy {
             name = "Cumbia",
             aliases = listOf("cumbias", "cumbia pop", "cumbia digital", "electrocumbia", "electro cumbia", "nueva cumbia"),
             subgenres = listOf(
+                Subgenre("cumbia_sanjuanera", "Cumbia sanjuanera", listOf("sanjuanera")),
                 Subgenre("cumbia_nortena", "Cumbia norteña", listOf("cumbia nortena", "cumbia piurana")),
                 Subgenre("cumbia_surena", "Cumbia sureña", listOf("cumbia surena")),
                 Subgenre(
-                    "chicha", "Chicha / Cumbia andina",
-                    listOf("chicha", "cumbia andina", "cumbia psicodelica", "chicha peruana", "cumbia amazonica"),
+                    "chicha", "Chicha / Cumbia amazónica",
+                    listOf(
+                        "chicha", "cumbia andina", "chicha / cumbia andina", "cumbia psicodelica",
+                        "chicha peruana", "cumbia amazonica", "chicha / cumbia amazonica",
+                    ),
                 ),
                 Subgenre(
                     "cumbia_romantica", "Cumbia romántica",
@@ -147,7 +151,15 @@ object Taxonomy {
             aliases = listOf("folclore andino", "musica andina", "andina", "andean"),
             subgenres = listOf(
                 Subgenre("huayno", "Huayno", listOf("huaino", "wayno")),
-                Subgenre("saya_caporales", "Saya / Caporales", listOf("saya", "caporales", "morenada", "tuntuna")),
+                Subgenre(
+                    "andina_contemporanea", "Música andina contemporánea",
+                    listOf("musica andina contemporanea", "andina contemporanea", "folclore andino contemporaneo"),
+                ),
+                Subgenre(
+                    "carnaval_cajamarquino", "Carnaval cajamarquino",
+                    listOf("carnaval", "carnavales"),
+                ),
+                Subgenre("saya_caporales", "Caporales / Saya", listOf("saya / caporales", "saya", "caporales", "morenada", "tuntuna")),
                 Subgenre(
                     "instrumental_andino", "Instrumental andino",
                     listOf("andina instrumental", "sanjuanito", "carnavalito", "sikuri"),
@@ -167,6 +179,7 @@ object Taxonomy {
                 Subgenre("house", "House", listOf("deep house", "tech house", "progressive house", "electro house", "tropical house")),
                 Subgenre("techno", "Techno", listOf("trance", "psytrance", "minimal techno")),
                 Subgenre("edm", "EDM", listOf("dubstep", "drum and bass", "dnb", "drum & bass", "future bass", "big room")),
+                Subgenre("phonk", "Phonk", listOf("drift phonk", "brazilian phonk")),
             ),
         ),
         // ---------- 7. Otros géneros principales ----------
@@ -185,14 +198,17 @@ object Taxonomy {
         Genre(
             id = "balada",
             name = "Balada",
-            aliases = listOf("balada romantica", "baladas", "balada pop", "r&b", "rnb", "soul", "funk"),
+            aliases = listOf(
+                "balada romantica", "baladas", "balada pop",
+                "r&b", "rnb", "soul", "soul / r&b", "soul/r&b", "r&b / soul", "r&b/soul", "funk",
+            ),
         ),
         Genre(
             id = "bandas_sonoras_clasica",
             name = "Bandas sonoras / Clásica",
             aliases = listOf(
                 "banda sonora", "bandas sonoras", "soundtrack", "ost", "score", "film score",
-                "clasica", "classical", "musica clasica", "opera", "orchestral", "anime",
+                "clasica", "classical", "musica clasica", "opera", "orchestral", "anime", "instrumental",
             ),
         ),
         // ---------- Géneros latinos y del mundo adicionales ----------
@@ -359,6 +375,10 @@ object Taxonomy {
         if (n.isEmpty()) return TagMatch(null, null, null, false)
         if (n in tooGeneralTags) return TagMatch(null, null, null, true)
         index[n]?.let { return TagMatch(it.genreId, it.subgenreId, null, false) }
+        val slashSpaced = n.replace("/", " / ").replace(Regex("\\s+"), " ").trim()
+        if (slashSpaced != n) {
+            index[slashSpaced]?.let { return TagMatch(it.genreId, it.subgenreId, null, false) }
+        }
 
         // "cumbia peruana", "salsa colombiana": género/subgénero + gentilicio.
         val words = n.split(' ')

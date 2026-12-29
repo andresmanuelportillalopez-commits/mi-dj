@@ -48,9 +48,11 @@ data class DjFilter(
     val moods: Set<String> = emptySet(),
     val genres: Set<String> = emptySet(),
     val subgenres: Set<String> = emptySet(),
+    val artists: Set<String> = emptySet(),
     val countries: Set<String> = emptySet(),
     val languages: Set<String> = emptySet(),
     val decades: Set<Int> = emptySet(),
+    val yearExpression: String = "",
     val origins: Set<OriginFilter> = emptySet(),
     val excludeArtists: Set<String> = emptySet(),
     val excludeGenres: Set<String> = emptySet(),
@@ -59,8 +61,9 @@ data class DjFilter(
     val rawQuery: String = "",
 ) {
     val isEmpty: Boolean
-        get() = moods.isEmpty() && genres.isEmpty() && subgenres.isEmpty() && countries.isEmpty() &&
-            languages.isEmpty() && decades.isEmpty() && origins.isEmpty() &&
+        get() = moods.isEmpty() && genres.isEmpty() && subgenres.isEmpty() && artists.isEmpty() &&
+            countries.isEmpty() && languages.isEmpty() && decades.isEmpty() &&
+            yearExpression.isBlank() && origins.isEmpty() &&
             excludeArtists.isEmpty() && excludeGenres.isEmpty() && excludeSubgenres.isEmpty() &&
             freeText.isNullOrBlank()
 
@@ -68,9 +71,14 @@ data class DjFilter(
         moods = moods + other.moods,
         genres = genres + other.genres,
         subgenres = subgenres + other.subgenres,
+        artists = artists + other.artists,
         countries = countries + other.countries,
         languages = languages + other.languages,
         decades = decades + other.decades,
+        yearExpression = listOf(yearExpression.trim(), other.yearExpression.trim())
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .joinToString("; "),
         origins = origins + other.origins,
         excludeArtists = excludeArtists + other.excludeArtists,
         excludeGenres = excludeGenres + other.excludeGenres,
@@ -103,4 +111,8 @@ data class FilterableTrack(
     val decade: Int?,
     val sources: Set<DataSource>,
     val needsReview: Boolean,
+    /** Mapa normalizado → nombre legible del artista para chips de la fila «Artistas». */
+    val artistDisplayByNorm: Map<String, String> = emptyMap(),
+    /** Año exacto de lanzamiento (si existe), usado por el selector de años tipo impresora. */
+    val year: Int? = null,
 )

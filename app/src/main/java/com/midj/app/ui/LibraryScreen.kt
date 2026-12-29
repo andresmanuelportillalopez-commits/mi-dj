@@ -74,14 +74,18 @@ fun LibraryScreen(
     val playerState by vm.player.state.collectAsState()
     var tab by rememberSaveable { mutableIntStateOf(0) }
 
+    val s = LocalAppStrings.current
     Column(Modifier.fillMaxSize()) {
         TopAppBar(
             title = {
                 Column {
-                    Text("Biblioteca")
+                    Text(s.libraryTitle)
                     if (totalCount > 0) {
-                        Text("$totalCount canciones", style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(
+                            if (s.isEnglish) "$totalCount tracks" else "$totalCount canciones",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
                 }
             },

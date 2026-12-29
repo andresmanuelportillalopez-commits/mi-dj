@@ -1,10 +1,15 @@
 package com.midj.app.ui
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -22,6 +27,7 @@ import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
@@ -38,6 +44,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.style.TextOverflow
@@ -46,6 +54,8 @@ import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.midj.app.data.TrackEntity
 import com.midj.app.playback.PlayerUiState
+import com.midj.app.ui.theme.Accent
+import com.midj.app.ui.theme.AccentCyan
 import java.io.File
 
 @Composable
@@ -78,12 +88,12 @@ fun TrackRow(
 ) {
     var menu by remember { mutableStateOf(false) }
     Row(
-        Modifier.fillMaxWidth().heightIn(min = 72.dp).clickable(onClick = onClick)
-            .padding(horizontal = 16.dp, vertical = 8.dp),
+        Modifier.fillMaxWidth().heightIn(min = 68.dp).clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 7.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Artwork(track.artPath, 52.dp)
-        Spacer(Modifier.width(14.dp))
+        Artwork(track.artPath, 50.dp, corner = 10.dp)
+        Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
             Text(track.title, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis,
                 color = if (highlighted) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface)
@@ -95,14 +105,14 @@ fun TrackRow(
             if (extraSubtitle != null) {
                 Text(
                     extraSubtitle,
-                    style = MaterialTheme.typography.bodyMedium,
+                    style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.tertiary,
                     maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
             }
         }
         Box {
-            IconButton(onClick = { menu = true }, modifier = Modifier.size(48.dp)) {
+            IconButton(onClick = { menu = true }, modifier = Modifier.size(46.dp)) {
                 Icon(Icons.Filled.MoreVert, "Más opciones")
             }
             DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
@@ -131,37 +141,149 @@ fun TrackRow(
     }
 }
 
+/**
+ * Botón principal AMOLED de v1.1: esquinas redondeadas consistentes (14dp),
+ * borde sutil iluminado esmeralda/cian y micro-animación suave al pulsar.
+ */
 @Composable
-fun BigButton(text: String, icon: ImageVector?, onClick: () -> Unit, modifier: Modifier = Modifier, tonal: Boolean = false) {
+fun BigButton(
+    text: String,
+    icon: ImageVector?,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    tonal: Boolean = false,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val scale by animateFloatAsState(if (pressed) 0.97f else 1f, label = "btnScale")
+    val shape = RoundedCornerShape(14.dp)
+
     val content: @Composable () -> Unit = {
-        if (icon != null) { Icon(icon, null); Spacer(Modifier.width(8.dp)) }
-        Text(text, style = MaterialTheme.typography.labelLarge)
+        if (icon != null) {
+            Icon(icon, null, modifier = Modifier.size(20.dp))
+            Spacer(Modifier.width(8.dp))
+        }
+        Text(text, style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
-    if (tonal) FilledTonalButton(onClick, modifier.heightIn(min = 56.dp)) { content() }
-    else Button(onClick, modifier.heightIn(min = 56.dp)) { content() }
+
+    if (tonal) {
+        FilledTonalButton(
+            onClick = onClick,
+            interactionSource = interaction,
+            shape = shape,
+            colors = ButtonDefaults.filledTonalButtonColors(
+                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                contentColor = MaterialTheme.colorScheme.onSurface,
+            ),
+            border = BorderStroke(
+                width = 1.dp,
+                brush = Brush.linearGradient(
+                    listOf(
+                        Accent.copy(alpha = 0.45f),
+                        AccentCyan.copy(alpha = 0.35f),
+                    )
+                ),
+            ),
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+            modifier = modifier.heightIn(min = 52.dp).scale(scale),
+        ) { content() }
+    } else {
+        Button(
+            onClick = onClick,
+            interactionSource = interaction,
+            shape = shape,
+            colors = ButtonDefaults.buttonColors(
+                containerColor = MaterialTheme.colorScheme.primary,
+                contentColor = MaterialTheme.colorScheme.onPrimary,
+            ),
+            border = BorderStroke(1.dp, AccentCyan.copy(alpha = 0.55f)),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+            modifier = modifier.heightIn(min = 52.dp).scale(scale),
+        ) { content() }
+    }
+}
+
+/**
+ * Botón destacado compacto con borde iluminado esmeralda/cian sobre #0D1117 / #11161D,
+ * estado activo nítido y micro-animación suave (para Rueda DJ y Ordenar / Agrupar).
+ */
+@Composable
+fun ActionPillButton(
+    text: String,
+    icon: ImageVector,
+    active: Boolean = false,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val scale by animateFloatAsState(if (pressed) 0.96f else 1f, label = "pillScale")
+    val shape = RoundedCornerShape(14.dp)
+
+    Surface(
+        onClick = onClick,
+        interactionSource = interaction,
+        shape = shape,
+        color = if (active) MaterialTheme.colorScheme.primaryContainer
+        else MaterialTheme.colorScheme.surfaceContainerHigh,
+        border = BorderStroke(
+            width = if (active) 1.3.dp else 1.dp,
+            brush = Brush.linearGradient(
+                if (active) listOf(Accent, AccentCyan)
+                else listOf(Accent.copy(alpha = 0.50f), AccentCyan.copy(alpha = 0.35f))
+            ),
+        ),
+        modifier = modifier.heightIn(min = 46.dp).scale(scale),
+    ) {
+        Row(
+            Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center,
+        ) {
+            Icon(
+                icon,
+                null,
+                tint = if (active) MaterialTheme.colorScheme.onPrimaryContainer else Accent,
+                modifier = Modifier.size(20.dp),
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text,
+                style = MaterialTheme.typography.labelLarge,
+                color = if (active) MaterialTheme.colorScheme.onPrimaryContainer
+                else MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
 }
 
 @Composable
 fun MiniPlayer(state: PlayerUiState, onOpen: () -> Unit, onToggle: () -> Unit, onNext: () -> Unit) {
     if (!state.hasMedia) return
-    Surface(color = MaterialTheme.colorScheme.surfaceContainerHigh, tonalElevation = 4.dp) {
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
+        tonalElevation = 4.dp,
+    ) {
         Row(
-            Modifier.fillMaxWidth().height(72.dp).clickable(onClick = onOpen).padding(horizontal = 12.dp),
+            Modifier.fillMaxWidth().height(70.dp).clickable(onClick = onOpen).padding(horizontal = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Artwork(state.artworkUri, 52.dp)
+            Artwork(state.artworkUri, 50.dp, corner = 10.dp)
             Column(Modifier.weight(1f)) {
                 Text(state.title, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyLarge)
                 Text(state.artist, maxLines = 1, overflow = TextOverflow.Ellipsis,
                     style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            IconButton(onClick = onToggle, modifier = Modifier.size(56.dp)) {
+            IconButton(onClick = onToggle, modifier = Modifier.size(52.dp)) {
                 Icon(if (state.isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                    if (state.isPlaying) "Pausa" else "Reproducir", modifier = Modifier.size(36.dp))
+                    if (state.isPlaying) "Pausa" else "Reproducir", modifier = Modifier.size(34.dp))
             }
-            IconButton(onClick = onNext, modifier = Modifier.size(56.dp)) {
-                Icon(Icons.Filled.SkipNext, "Siguiente", modifier = Modifier.size(32.dp))
+            IconButton(onClick = onNext, modifier = Modifier.size(52.dp)) {
+                Icon(Icons.Filled.SkipNext, "Siguiente", modifier = Modifier.size(30.dp))
             }
         }
     }

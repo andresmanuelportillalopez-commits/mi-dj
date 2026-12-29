@@ -1,4 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Mi DJ</string>
+    <string name="nav_dj">Mi DJ</string>
+    <string name="nav_library">Biblioteca</string>
+    <string name="nav_review">Por revisar</string>
+    <string name="nav_settings">Ajustes</string>
+    <string name="eq_dsp_title">Ecualizador y DSP</string>
+    <string name="now_playing">Reproduciendo</string>
 </resources>

@@ -7,9 +7,9 @@ import com.midj.core.TextNorm
  */
 enum class Mood(val id: String, val label: String) {
     MELANCOLICO("melancolico", "Melancólico / Triste"),
-    ROMANTICO("romantico", "Romántico"),
+    ROMANTICO("romantico", "Romántico / Ternura"),
     TRANQUILO("tranquilo", "Tranquilo / Enfoque"),
-    FIESTA("fiesta", "Fiesta / Bailable"),
+    FIESTA("fiesta", "Alegre / Fiesta"),
     ENERGIA("energia", "Energía / Potencia");
 
     companion object {
@@ -32,6 +32,9 @@ enum class Mood(val id: String, val label: String) {
 
             put("romantico", ROMANTICO)
             put("romantica", ROMANTICO)
+            put("romantico / ternura", ROMANTICO)
+            put("ternura", ROMANTICO)
+            put("tierno", ROMANTICO)
             put("romance", ROMANTICO)
             put("romantic", ROMANTICO)
             put("amor", ROMANTICO)
@@ -48,7 +51,10 @@ enum class Mood(val id: String, val label: String) {
 
             put("fiesta", FIESTA)
             put("bailable", FIESTA)
+            put("fiesta / bailable", FIESTA)
+            put("alegre / fiesta", FIESTA)
             put("alegre", FIESTA)
+            put("alegria", FIESTA)
             put("party", FIESTA)
             put("dance", FIESTA)
 
@@ -120,6 +126,7 @@ object MoodClassifier {
         "hard_rock" to listOf(Mood.ENERGIA),
         "punk_rock" to listOf(Mood.ENERGIA),
         // Cumbia
+        "cumbia_sanjuanera" to listOf(Mood.FIESTA),
         "cumbia_nortena" to listOf(Mood.FIESTA),
         "cumbia_surena" to listOf(Mood.FIESTA),
         "chicha" to listOf(Mood.FIESTA),
@@ -130,6 +137,7 @@ object MoodClassifier {
         "timba" to listOf(Mood.FIESTA),
         "salsa_romantica" to listOf(Mood.ROMANTICO),
         // Folclore andino
+        "carnaval_cajamarquino" to listOf(Mood.FIESTA),
         "saya_caporales" to listOf(Mood.FIESTA),
         "instrumental_andino" to listOf(Mood.TRANQUILO),
         // Electrónica
@@ -137,6 +145,7 @@ object MoodClassifier {
         "house" to listOf(Mood.FIESTA),
         "edm" to listOf(Mood.FIESTA),
         "techno" to listOf(Mood.ENERGIA),
+        "phonk" to listOf(Mood.ENERGIA),
     )
 
     /** Géneros principales con ambiente inequívoco (solo cuando un subgénero no determinó otro). */

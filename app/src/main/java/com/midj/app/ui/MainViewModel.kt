@@ -13,8 +13,12 @@ import com.midj.app.MiDjApp
 import com.midj.app.classify.ClassifyWorker
 import com.midj.app.data.AiSettings
 import com.midj.app.data.AlbumRow
+import com.midj.app.data.AppFontScale
+import com.midj.app.data.AppLanguage
+import com.midj.app.data.AppearanceSettings
 import com.midj.app.data.ArtistRow
 import com.midj.app.data.ArtistWithClassRow
+import com.midj.app.data.CoverStyle
 import com.midj.app.data.ExclusionEntity
 import com.midj.app.data.SavedListEntity
 import com.midj.app.data.SourcedJson
@@ -84,6 +88,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     val player = PlayerConnection(app, viewModelScope)
     val equalizer = midj.equalizer
+    val visualizerBars: StateFlow<FloatArray> = midj.visualizer.bars
     val runLogLines: StateFlow<List<String>> = midj.runLog.lines
 
     val folderUri: StateFlow<String?> = midj.settings.folderUri
@@ -91,6 +96,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     val aiSettings: StateFlow<AiSettings> = midj.settings.ai
         .stateIn(viewModelScope, SharingStarted.Eagerly, AiSettings())
+
+    val appearance: StateFlow<AppearanceSettings> = midj.settings.appearance
+        .stateIn(viewModelScope, SharingStarted.Eagerly, AppearanceSettings())
 
     // ---------- Biblioteca ----------
     val query = MutableStateFlow("")
@@ -149,7 +157,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val _events = MutableSharedFlow<UndoMessage>(extraBufferCapacity = 8)
     val events: SharedFlow<UndoMessage> = _events
 
-    // ---------- Fase 3: Mi DJ (órdenes sin conexión, chips, listas guardadas y exclusiones) ----------
+    // ---------- Fase 3–v1.1: Mi DJ (órdenes sin conexión, chips, artistas, listas guardadas y exclusiones) ----------
     val djQuery = MutableStateFlow("")
     val djChips = MutableStateFlow(DjFilter())
 
@@ -171,10 +179,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val allTracksWithClass: StateFlow<List<TrackWithClass>> =
         djDao.allTracksWithClass().stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
-    private val artistLinksByTrack: StateFlow<Map<Long, Set<String>>> = djDao.allArtistLinksFlow()
+    private val artistLinksByTrack: StateFlow<Map<Long, Map<String, String>>> = djDao.allArtistLinksFlow()
         .map { links ->
-            links.groupBy({ it.trackId }, { TextNorm.normalize(it.artistName) })
-                .mapValues { it.value.toSet() }
+            val out = HashMap<Long, LinkedHashMap<String, String>>()
+            for (l in links) {
+                val norm = TextNorm.normalize(l.artistName)
+                if (norm.isNotEmpty()) {
+                    out.getOrPut(l.trackId) { LinkedHashMap() }.putIfAbsent(norm, l.artistName)
+                }
+            }
+            out
         }
         .flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
@@ -191,25 +205,51 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         projectedTracks,
         djEffectiveFilter,
         exclusions,
-    ) { project, filter, excl ->
-        FacetEngine.compute(project, filter, excl, todayIso())
+        appearance.map { it.advancedFiltersDefault }.distinctUntilChanged(),
+    ) { project, filter, excl, advanced ->
+        FacetEngine.compute(project, filter, excl, todayIso(), showAllSubgenres = advanced)
     }.flowOn(Dispatchers.Default)
         .distinctUntilChanged()
         .stateIn(
             viewModelScope,
             SharingStarted.Eagerly,
-            FacetState(emptyList(), emptyList(), emptyList(), emptyList(), emptyList(), emptyList(), emptyList()),
+            FacetState(emptyList(), emptyList(), emptyList(), emptyList(), emptyList(), emptyList(), emptyList(), emptyList()),
         )
+
+    private val sortShuffleSeed = MutableStateFlow(System.currentTimeMillis())
+
+    val sortConfig: StateFlow<com.midj.core.filter.TrackSortConfig> = combine(
+        midj.settings.sortConfig,
+        sortShuffleSeed,
+    ) { saved, seed ->
+        saved.copy(shuffleSeed = seed)
+    }.distinctUntilChanged().stateIn(
+        viewModelScope,
+        SharingStarted.Eagerly,
+        com.midj.core.filter.TrackSortConfig(),
+    )
 
     val djFilteredTracks: StateFlow<List<TrackWithClass>> = combine(
         allTracksWithClass,
         projectedTracks,
         djEffectiveFilter,
         exclusions,
-    ) { all, project, filter, excl ->
+        sortConfig,
+    ) { all, project, filter, excl, sort ->
         val byId = all.associateBy { it.track.id }
         val matched = FilterEngine.filter(project, filter, excl, todayIso())
-        matched.mapNotNull { byId[it.trackId] }
+            .mapNotNull { byId[it.trackId] }
+        com.midj.core.filter.TrackSortEngine.sort(matched, sort) { twc ->
+            com.midj.core.filter.SortableTrackMeta(
+                id = twc.track.id,
+                title = twc.track.title,
+                artist = twc.track.artistDisplay,
+                album = twc.track.album,
+                year = twc.track.year ?: twc.clsDecade,
+                durationMs = twc.track.durationMs,
+                addedAt = twc.track.scannedAt.takeIf { it > 0L } ?: twc.track.lastModified,
+            )
+        }
     }.flowOn(Dispatchers.Default)
         .distinctUntilChanged()
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
@@ -218,14 +258,18 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.IO) {
             djDao.deleteExpiredToday(todayIso())
         }
+        viewModelScope.launch {
+            appearance.map { it.visualizerEnabled }.distinctUntilChanged().collect { on ->
+                midj.visualizer.enabled = on
+            }
+        }
     }
 
-    private fun toFilterable(twc: TrackWithClass, artistNorms: Set<String>): FilterableTrack {
+    private fun toFilterable(twc: TrackWithClass, artistMap: Map<String, String>): FilterableTrack {
         val g = SourcedJson.decode(twc.genresJson)
         val s = SourcedJson.decode(twc.subgenresJson)
         val (migG, migS) = Taxonomy.migrateLegacy(g.map { it.value }, s.map { it.value })
         val storedMoods = SourcedJson.decode(twc.moodsJson)
-        // Si la fila acaba de migrar de Room 4→5 y aún no tiene moodsJson, los calculamos en memoria al vuelo.
         val moods = if (storedMoods.isNotEmpty()) storedMoods else MoodClassifier.classify(
             manualMoods = emptyList(),
             genres = migG,
@@ -240,13 +284,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         twc.clsCountrySource?.let { runCatching { srcs += DataSource.valueOf(it) } }
         twc.clsLanguageSource?.let { runCatching { srcs += DataSource.valueOf(it) } }
         twc.clsDecadeSource?.let { runCatching { srcs += DataSource.valueOf(it) } }
-        val allArtists = artistNorms.ifEmpty { setOf(TextNorm.normalize(twc.track.artistDisplay)) }
+        val resolvedArtistMap = if (artistMap.isNotEmpty()) artistMap else {
+            val norm = TextNorm.normalize(twc.track.artistDisplay)
+            if (norm.isNotEmpty()) mapOf(norm to twc.track.artistDisplay) else emptyMap()
+        }
         return FilterableTrack(
             trackId = twc.track.id,
             title = twc.track.title,
             album = twc.track.album,
             artistDisplay = twc.track.artistDisplay,
-            allArtistsNormalized = allArtists,
+            allArtistsNormalized = resolvedArtistMap.keys,
             genres = migG.toSet(),
             subgenres = migS.toSet(),
             moods = moods.map { it.value }.toSet(),
@@ -255,6 +302,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             decade = twc.clsDecade,
             sources = srcs,
             needsReview = twc.needsReview ?: !twc.track.decadeConfirmed,
+            artistDisplayByNorm = resolvedArtistMap,
+            year = twc.track.year,
         )
     }
 
@@ -384,6 +433,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         f.copy(subgenres = if (id in f.subgenres) f.subgenres - id else f.subgenres + id)
     }
 
+    fun toggleArtistChip(normArtist: String) = updateChips { f ->
+        f.copy(artists = if (normArtist in f.artists) f.artists - normArtist else f.artists + normArtist)
+    }
+
+    fun setSelectedArtists(artists: Set<String>) = updateChips { f ->
+        f.copy(artists = artists)
+    }
+
     fun toggleCountryChip(code: String) = updateChips { f ->
         f.copy(countries = if (code in f.countries) f.countries - code else f.countries + code)
     }
@@ -396,6 +453,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         f.copy(decades = if (dec in f.decades) f.decades - dec else f.decades + dec)
     }
 
+    fun setYearExpression(expr: String) = updateChips { f ->
+        f.copy(yearExpression = expr)
+    }
+
     fun toggleOriginChip(origin: OriginFilter) = updateChips { f ->
         f.copy(origins = if (origin in f.origins) f.origins - origin else f.origins + origin)
     }
@@ -403,6 +464,68 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun clearDjFilters() {
         djQuery.value = ""
         djChips.value = DjFilter()
+    }
+
+    // ---------- v1.1: Ordenamiento y agrupación persistente ----------
+    fun setSortField(field: com.midj.core.filter.TrackSortField) {
+        val cur = sortConfig.value
+        val nextDir = if (cur.field == field) cur.direction
+        else when (field) {
+            com.midj.core.filter.TrackSortField.YEAR,
+            com.midj.core.filter.TrackSortField.DATE_ADDED -> com.midj.core.filter.SortDirection.DESC
+            else -> com.midj.core.filter.SortDirection.ASC
+        }
+        if (field == com.midj.core.filter.TrackSortField.SHUFFLE) {
+            sortShuffleSeed.value = System.nanoTime()
+        }
+        viewModelScope.launch { midj.settings.saveSortConfig(field, nextDir, cur.showArtistHeaders) }
+    }
+
+    fun toggleSortDirection() {
+        val cur = sortConfig.value
+        val next = cur.direction.toggle()
+        viewModelScope.launch { midj.settings.saveSortConfig(cur.field, next, cur.showArtistHeaders) }
+    }
+
+    fun setShowArtistHeaders(show: Boolean) {
+        val cur = sortConfig.value
+        viewModelScope.launch { midj.settings.saveSortConfig(cur.field, cur.direction, show) }
+    }
+
+    fun reshuffleSortOrder() {
+        sortShuffleSeed.value = System.nanoTime()
+        val cur = sortConfig.value
+        if (cur.field != com.midj.core.filter.TrackSortField.SHUFFLE) {
+            viewModelScope.launch {
+                midj.settings.saveSortConfig(
+                    com.midj.core.filter.TrackSortField.SHUFFLE,
+                    cur.direction,
+                    cur.showArtistHeaders,
+                )
+            }
+        }
+    }
+
+    // ---------- v1.1: Apariencia, Idioma, Visualizador y Modo avanzado ----------
+    fun setCoverStyle(style: CoverStyle) {
+        viewModelScope.launch { midj.settings.setCoverStyle(style) }
+    }
+
+    fun setFontScale(scale: AppFontScale) {
+        viewModelScope.launch { midj.settings.setFontScale(scale) }
+    }
+
+    fun setLanguage(lang: AppLanguage) {
+        viewModelScope.launch { midj.settings.setLanguage(lang) }
+    }
+
+    fun setVisualizerEnabled(enabled: Boolean) {
+        midj.visualizer.enabled = enabled
+        viewModelScope.launch { midj.settings.setVisualizerEnabled(enabled) }
+    }
+
+    fun setAdvancedFiltersDefault(enabled: Boolean) {
+        viewModelScope.launch { midj.settings.setAdvancedFiltersDefault(enabled) }
     }
 
     private fun updateChips(fn: (DjFilter) -> DjFilter) {
