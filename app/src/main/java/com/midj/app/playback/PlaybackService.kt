@@ -3,7 +3,6 @@ package com.midj.app.playback
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
-import android.media.AudioManager
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
@@ -25,9 +24,9 @@ import com.midj.app.MiDjApp
 import com.midj.core.audio.ShufflePlan
 
 /**
- * Servicio de reproducción (v1.1):
+ * Servicio de reproducción (v1.1.1):
  *  - Segundo plano, notificación, pantalla de bloqueo y Bluetooth vía MediaSession.
- *  - Motor DSP de 15 bandas (DynamicsProcessing) + Visualizador AudioProcessor pass-through.
+ *  - Cadena de audio: DspAudioProcessor (software 32-bit Float Biquad IIR, 15 bandas) → VisualizerAudioProcessor.
  *  - ShuffleAwarePlayer: reconstruye DefaultShuffleOrder colocando la canción actual al principio
  *    para recorrer el 100 % de las pistas sin truncarse, y mantiene el botón «Siguiente» siempre
  *    disponible en notificaciones y controles Bluetooth regenerando ciclos sin repetir la última pista.
@@ -40,8 +39,6 @@ class PlaybackService : MediaSessionService() {
     override fun onCreate() {
         super.onCreate()
         val app = application as MiDjApp
-        val audioSessionId = getSystemService(AudioManager::class.java).generateAudioSessionId()
-
         val renderersFactory = object : DefaultRenderersFactory(this) {
             override fun buildAudioSink(
                 context: Context,
@@ -50,7 +47,8 @@ class PlaybackService : MediaSessionService() {
             ): AudioSink = DefaultAudioSink.Builder(context)
                 .setEnableFloatOutput(enableFloatOutput)
                 .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
-                .setAudioProcessors(arrayOf(app.visualizer))
+                // DSP 32-bit Float ANTES del Visualizador para que las barras reaccionen al audio ecualizado
+                .setAudioProcessors(arrayOf(app.dspProcessor, app.visualizer))
                 .build()
         }
 
@@ -66,18 +64,11 @@ class PlaybackService : MediaSessionService() {
             .setWakeMode(C.WAKE_MODE_LOCAL)
             .build()
 
-        exoPlayer.audioSessionId = audioSessionId
-        app.equalizer.attach(audioSessionId)
+        app.equalizer.markServiceActive(true)
 
         val shufflePlayer = ShuffleAwarePlayer(exoPlayer)
 
         exoPlayer.addListener(object : Player.Listener {
-            override fun onAudioSessionIdChanged(newSessionId: Int) {
-                if (newSessionId != C.AUDIO_SESSION_ID_UNSET && newSessionId != 0) {
-                    app.equalizer.attach(newSessionId)
-                }
-            }
-
             override fun onPlaybackStateChanged(playbackState: Int) {
                 // Al terminar el último tema de un ciclo aleatorio, regeneramos nuevo ciclo sin repetir inmediatamente.
                 if (playbackState == Player.STATE_ENDED &&
@@ -124,7 +115,7 @@ class PlaybackService : MediaSessionService() {
     }
 
     override fun onDestroy() {
-        (application as MiDjApp).equalizer.release()
+        (application as MiDjApp).equalizer.markServiceActive(false)
         session?.run {
             player.release()
             release()

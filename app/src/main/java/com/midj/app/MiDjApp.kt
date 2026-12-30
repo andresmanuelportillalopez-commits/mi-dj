@@ -5,6 +5,7 @@ import com.midj.app.classify.AnalysisRunLog
 import com.midj.app.classify.ClassificationRepository
 import com.midj.app.data.AppDatabase
 import com.midj.app.data.SettingsRepository
+import com.midj.app.playback.DspAudioProcessor
 import com.midj.app.playback.EqualizerController
 import com.midj.app.playback.VisualizerAudioProcessor
 import com.midj.app.scan.LibraryScanner
@@ -16,6 +17,7 @@ class MiDjApp : Application() {
     val scanner: LibraryScanner by lazy { LibraryScanner(this, db) }
     val classifier: ClassificationRepository by lazy { ClassificationRepository(db) }
     val runLog: AnalysisRunLog by lazy { AnalysisRunLog(this) }
-    val equalizer: EqualizerController by lazy { EqualizerController(settings) }
+    val dspProcessor: DspAudioProcessor by lazy { DspAudioProcessor() }
+    val equalizer: EqualizerController by lazy { EqualizerController(settings, dspProcessor) }
     val visualizer: VisualizerAudioProcessor by lazy { VisualizerAudioProcessor() }
 }

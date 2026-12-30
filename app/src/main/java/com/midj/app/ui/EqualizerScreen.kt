@@ -79,9 +79,8 @@ fun EqualizerScreen(eq: EqualizerController, onBack: () -> Unit) {
                 Column {
                     Text(s.dspTitle)
                     val engineText = when (state.engineType) {
-                        DspEngineType.DYNAMICS_PROCESSING -> s.dspEngineActive
-                        DspEngineType.LEGACY_EQUALIZER -> s.dspEngineFallback
-                        DspEngineType.NONE -> s.dspEngineStandby
+                        DspEngineType.SOFTWARE_FLOAT -> s.dspEngineActive
+                        DspEngineType.STANDBY -> s.dspEngineStandby
                     }
                     Text(
                         engineText,

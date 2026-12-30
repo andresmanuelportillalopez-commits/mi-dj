@@ -67,19 +67,26 @@ class VisualizerAudioProcessor : BaseAudioProcessor() {
     }
 
     override fun onConfigure(inputAudioFormat: AudioFormat): AudioFormat {
-        // Soportamos PCM 16-bit (estándar en ExoPlayer para FLAC/MP3/AAC/Opus) en pass-through puro.
-        return if (inputAudioFormat.encoding == C.ENCODING_PCM_16BIT) inputAudioFormat else AudioFormat.NOT_SET
+        val supported = inputAudioFormat.encoding == C.ENCODING_PCM_16BIT ||
+            inputAudioFormat.encoding == C.ENCODING_PCM_FLOAT ||
+            inputAudioFormat.encoding == C.ENCODING_PCM_24BIT ||
+            inputAudioFormat.encoding == C.ENCODING_PCM_32BIT
+        return if (supported) inputAudioFormat else AudioFormat.NOT_SET
     }
 
     override fun queueInput(inputBuffer: ByteBuffer) {
         val remaining = inputBuffer.remaining()
         if (remaining <= 0) return
 
-        if (enabled && inputAudioFormat.encoding == C.ENCODING_PCM_16BIT) {
+        if (enabled) {
             val now = SystemClock.uptimeMillis()
             if (now - lastEmitMs >= MIN_EMIT_INTERVAL_MS) {
                 lastEmitMs = now
-                analyzePcm16(inputBuffer, inputAudioFormat.channelCount.coerceAtLeast(1))
+                analyzePcm(
+                    buf = inputBuffer,
+                    channels = inputAudioFormat.channelCount.coerceAtLeast(1),
+                    encoding = inputAudioFormat.encoding,
+                )
             }
         }
 
@@ -99,10 +106,16 @@ class VisualizerAudioProcessor : BaseAudioProcessor() {
         _bars.value = FloatArray(BAR_COUNT)
     }
 
-    private fun analyzePcm16(buf: ByteBuffer, channels: Int) {
+    private fun analyzePcm(buf: ByteBuffer, channels: Int, encoding: Int) {
+        val bytesPerSample = when (encoding) {
+            C.ENCODING_PCM_16BIT -> 2
+            C.ENCODING_PCM_24BIT -> 3
+            C.ENCODING_PCM_FLOAT, C.ENCODING_PCM_32BIT -> 4
+            else -> return
+        }
         val startPos = buf.position()
         val limit = buf.limit()
-        val frameBytes = channels * 2
+        val frameBytes = channels * bytesPerSample
         val availableFrames = (limit - startPos) / frameBytes
         if (availableFrames < 32) return
 
@@ -112,7 +125,19 @@ class VisualizerAudioProcessor : BaseAudioProcessor() {
                 var sum = 0f
                 val base = startPos + i * frameBytes
                 for (ch in 0 until channels) {
-                    sum += buf.getShort(base + ch * 2).toFloat() / 32768f
+                    val off = base + ch * bytesPerSample
+                    sum += when (encoding) {
+                        C.ENCODING_PCM_16BIT -> buf.getShort(off).toFloat() / 32768f
+                        C.ENCODING_PCM_FLOAT -> buf.getFloat(off).coerceIn(-1f, 1f)
+                        C.ENCODING_PCM_24BIT -> {
+                            val b0 = buf.get(off).toInt() and 0xFF
+                            val b1 = buf.get(off + 1).toInt() and 0xFF
+                            val b2 = buf.get(off + 2).toInt()
+                            ((b2 shl 16) or (b1 shl 8) or b0).toFloat() / 8388608f
+                        }
+                        C.ENCODING_PCM_32BIT -> (buf.getInt(off).toDouble() / 2147483648.0).toFloat()
+                        else -> 0f
+                    }
                 }
                 real[i] = (sum / channels) * window[i]
             } else {
