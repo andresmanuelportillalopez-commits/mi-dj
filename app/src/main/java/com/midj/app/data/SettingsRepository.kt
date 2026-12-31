@@ -91,6 +91,9 @@ class SettingsRepository(private val context: Context) {
     private val kSortField = stringPreferencesKey("sort_field")
     private val kSortDirection = stringPreferencesKey("sort_direction")
     private val kSortArtistHeaders = booleanPreferencesKey("sort_artist_headers")
+    private val kLibSortField = stringPreferencesKey("lib_sort_field")
+    private val kLibSortDirection = stringPreferencesKey("lib_sort_direction")
+    private val kLibSortArtistHeaders = booleanPreferencesKey("lib_sort_artist_headers")
 
     val folderUri: Flow<String?> = context.dataStore.data.map { it[kFolder] }
 
@@ -179,6 +182,26 @@ class SettingsRepository(private val context: Context) {
             it[kSortField] = field.id
             it[kSortDirection] = direction.id
             it[kSortArtistHeaders] = showArtistHeaders
+        }
+    }
+
+    val librarySortConfig: Flow<com.midj.core.filter.TrackSortConfig> = context.dataStore.data.map { p ->
+        com.midj.core.filter.TrackSortConfig(
+            field = com.midj.core.filter.TrackSortField.fromId(p[kLibSortField]),
+            direction = com.midj.core.filter.SortDirection.fromId(p[kLibSortDirection]),
+            showArtistHeaders = p[kLibSortArtistHeaders] ?: false,
+        )
+    }
+
+    suspend fun saveLibrarySortConfig(
+        field: com.midj.core.filter.TrackSortField,
+        direction: com.midj.core.filter.SortDirection,
+        showArtistHeaders: Boolean,
+    ) {
+        context.dataStore.edit {
+            it[kLibSortField] = field.id
+            it[kLibSortDirection] = direction.id
+            it[kLibSortArtistHeaders] = showArtistHeaders
         }
     }
 

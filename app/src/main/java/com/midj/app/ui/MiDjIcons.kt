@@ -198,4 +198,21 @@ object MiDjIcons {
             }
         }.build()
     }
+
+    /** Letras / Karaoke (líneas de texto sincronizadas con comillas / micrófono minimalista). */
+    val Lyrics: ImageVector by lazy {
+        ImageVector.Builder("MiDjLyrics", 24.dp, 24.dp, 24f, 24f).apply {
+            path(
+                stroke = stroke, strokeLineWidth = 1.9f,
+                strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(4f, 6.5f); lineTo(15f, 6.5f)
+                moveTo(4f, 11.5f); lineTo(20f, 11.5f)
+                moveTo(4f, 16.5f); lineTo(13f, 16.5f)
+                // Pequeña corchea a la derecha
+                moveTo(17.5f, 18.5f); lineTo(17.5f, 13.5f); lineTo(20.5f, 12.8f)
+                moveTo(16f, 18.5f); arcTo(1.5f, 1.5f, 0f, true, true, 15.99f, 18.5f)
+            }
+        }.build()
+    }
 }

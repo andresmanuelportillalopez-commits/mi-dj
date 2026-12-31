@@ -89,7 +89,7 @@ fun TrackRow(
     var menu by remember { mutableStateOf(false) }
     Row(
         Modifier.fillMaxWidth().heightIn(min = 68.dp).clickable(onClick = onClick)
-            .padding(horizontal = 16.dp, vertical = 7.dp),
+            .padding(start = 16.dp, end = 22.dp, top = 7.dp, bottom = 7.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Artwork(track.artPath, 50.dp, corner = 10.dp)

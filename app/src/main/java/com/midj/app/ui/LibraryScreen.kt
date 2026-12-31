@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Album
@@ -30,6 +31,7 @@ import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -44,6 +46,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -53,6 +57,12 @@ import androidx.compose.ui.unit.dp
 import com.midj.app.data.AlbumRow
 import com.midj.app.data.ArtistRow
 import com.midj.app.data.TrackEntity
+import com.midj.core.TextNorm
+import com.midj.core.filter.FastScrollLabelFormatter
+import com.midj.core.filter.SortDirection
+import com.midj.core.filter.SortableTrackMeta
+import com.midj.core.filter.TrackSortConfig
+import com.midj.core.filter.TrackSortField
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -72,7 +82,9 @@ fun LibraryScreen(
     val albums by vm.albums.collectAsState()
     val totalCount by vm.trackCount.collectAsState()
     val playerState by vm.player.state.collectAsState()
+    val libSort by vm.librarySortConfig.collectAsState()
     var tab by rememberSaveable { mutableIntStateOf(0) }
+    var showSortSheet by remember { mutableStateOf(false) }
 
     val s = LocalAppStrings.current
     Column(Modifier.fillMaxSize()) {
@@ -90,8 +102,18 @@ fun LibraryScreen(
                 }
             },
             actions = {
+                if (tab == 0 && totalCount > 0) {
+                    IconButton(onClick = { showSortSheet = true }, modifier = Modifier.size(48.dp)) {
+                        Icon(
+                            MiDjIcons.SortGroup,
+                            "Ordenar canciones",
+                            tint = if (libSort.field != TrackSortField.TITLE || libSort.direction != SortDirection.ASC)
+                                MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
+                }
                 if (folder != null && !scan.running) {
-                    IconButton(onClick = vm::rescan, modifier = Modifier.size(56.dp)) {
+                    IconButton(onClick = vm::rescan, modifier = Modifier.size(48.dp)) {
                         Icon(Icons.Filled.Refresh, "Volver a escanear")
                     }
                 }
@@ -142,11 +164,29 @@ fun LibraryScreen(
         }
 
         when (tab) {
-            0 -> TracksTab(tracks, playerState.queue.getOrNull(playerState.currentIndex)?.mediaId, vm,
-                onOpenTrackClassify = onOpenTrackClassify, onRequestExclude = onRequestExclude)
+            0 -> TracksTab(
+                tracks = tracks,
+                currentId = playerState.queue.getOrNull(playerState.currentIndex)?.mediaId,
+                vm = vm,
+                sortConfig = libSort,
+                onOpenSort = { showSortSheet = true },
+                onOpenTrackClassify = onOpenTrackClassify,
+                onRequestExclude = onRequestExclude,
+            )
             1 -> ArtistsTab(artists, onOpenArtist)
             2 -> AlbumsTab(albums, onOpenAlbum)
         }
+    }
+
+    if (showSortSheet) {
+        SortGroupBottomSheet(
+            config = libSort,
+            onSelectField = vm::setLibrarySortField,
+            onToggleDirection = vm::toggleLibrarySortDirection,
+            onSetShowArtistHeaders = vm::setLibraryShowArtistHeaders,
+            onReshuffle = vm::reshuffleLibrarySortOrder,
+            onDismiss = { showSortSheet = false },
+        )
     }
 }
 
@@ -194,38 +234,129 @@ private fun TracksTab(
     tracks: List<TrackEntity>,
     currentId: String?,
     vm: MainViewModel,
+    sortConfig: TrackSortConfig = TrackSortConfig(),
+    onOpenSort: (() -> Unit)? = null,
     extraSubtitle: ((TrackEntity) -> String?)? = null,
     onOpenTrackClassify: ((Long) -> Unit)? = null,
     onRequestExclude: ((TrackEntity) -> Unit)? = null,
 ) {
+    val s = LocalAppStrings.current
     if (tracks.isEmpty()) {
         Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
             Text("No hay canciones que coincidan.", color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         return
     }
-    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 16.dp)) {
-        item {
-            Row(Modifier.fillMaxWidth().padding(16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                BigButton("Reproducir", Icons.Filled.PlayArrow, onClick = { vm.player.play(tracks, 0) },
-                    modifier = Modifier.weight(1f))
-                BigButton("Aleatorio", Icons.Filled.Shuffle, onClick = { vm.player.play(tracks, 0, shuffle = true) },
-                    modifier = Modifier.weight(1f), tonal = true)
+    val listState = rememberLazyListState()
+    val showArtistDividers = sortConfig.field == TrackSortField.ARTIST && sortConfig.showArtistHeaders
+
+    Box(Modifier.fillMaxSize()) {
+        LazyColumn(
+            state = listState,
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(bottom = 16.dp),
+        ) {
+            item(key = "lib_tracks_header") {
+                Column(
+                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        BigButton("Reproducir", Icons.Filled.PlayArrow, onClick = { vm.player.play(tracks, 0) },
+                            modifier = Modifier.weight(1f))
+                        BigButton("Aleatorio", Icons.Filled.Shuffle, onClick = { vm.player.play(tracks, 0, shuffle = true) },
+                            modifier = Modifier.weight(1f), tonal = true)
+                    }
+                    if (onOpenSort != null) {
+                        val fieldLabel = if (s.isEnglish) sortConfig.field.labelEn else sortConfig.field.labelEs
+                        val dirArrow = if (sortConfig.field == TrackSortField.SHUFFLE) ""
+                        else if (sortConfig.direction == SortDirection.ASC) " ↑" else " ↓"
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                "${tracks.size} canciones",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            ActionPillButton(
+                                text = "${s.sortGroupBtn} · $fieldLabel$dirArrow",
+                                icon = MiDjIcons.SortGroup,
+                                active = sortConfig.field != TrackSortField.TITLE ||
+                                    sortConfig.direction != SortDirection.ASC,
+                                onClick = onOpenSort,
+                            )
+                        }
+                    }
+                }
+            }
+            itemsIndexed(tracks, key = { _, t -> t.id }) { index, t ->
+                if (showArtistDividers) {
+                    val currNorm = TextNorm.normalize(t.artistDisplay)
+                    val prevNorm = tracks.getOrNull(index - 1)?.let { TextNorm.normalize(it.artistDisplay) }
+                    if (currNorm != prevNorm) {
+                        Row(
+                            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                t.artistDisplay,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.primary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    }
+                }
+                val dateSubtitle = if (extraSubtitle == null && sortConfig.field == TrackSortField.DATE_ADDED) {
+                    FastScrollLabelFormatter.monthYearOf(
+                        t.lastModified.takeIf { it > 0L } ?: t.scannedAt,
+                        english = s.isEnglish,
+                    )
+                } else extraSubtitle?.invoke(t)
+
+                TrackRow(
+                    track = t,
+                    highlighted = currentId == t.id.toString(),
+                    extraSubtitle = dateSubtitle,
+                    onClick = { vm.player.play(tracks, index) },
+                    onPlayNext = { vm.player.playNext(t) },
+                    onAddToQueue = { vm.player.addToQueue(t) },
+                    onEditClassification = onOpenTrackClassify?.let { cb -> { cb(t.id) } },
+                    onClassifyNow = { vm.classifySingleTrack(t.id) },
+                    onExclude = onRequestExclude?.let { cb -> { cb(t) } },
+                )
             }
         }
-        itemsIndexed(tracks, key = { _, t -> t.id }) { index, t ->
-            TrackRow(
-                track = t,
-                highlighted = currentId == t.id.toString(),
-                extraSubtitle = extraSubtitle?.invoke(t),
-                onClick = { vm.player.play(tracks, index) },
-                onPlayNext = { vm.player.playNext(t) },
-                onAddToQueue = { vm.player.addToQueue(t) },
-                onEditClassification = onOpenTrackClassify?.let { cb -> { cb(t.id) } },
-                onClassifyNow = { vm.classifySingleTrack(t.id) },
-                onExclude = onRequestExclude?.let { cb -> { cb(t) } },
-            )
-        }
+
+        SmartFastScroller(
+            listState = listState,
+            itemCount = tracks.size,
+            headerItemCount = 1,
+            labelForIndex = { idx ->
+                val t = tracks[idx]
+                FastScrollLabelFormatter.labelForTrack(
+                    meta = SortableTrackMeta(
+                        id = t.id,
+                        title = t.title,
+                        artist = t.artistDisplay,
+                        album = t.album,
+                        year = t.year,
+                        durationMs = t.durationMs,
+                        addedAt = t.scannedAt,
+                        modifiedAt = t.lastModified,
+                        trackNumber = t.trackNumber,
+                    ),
+                    field = sortConfig.field,
+                    index = idx,
+                    english = s.isEnglish,
+                )
+            },
+        )
     }
 }
 
@@ -237,23 +368,36 @@ private fun ArtistsTab(artists: List<ArtistRow>, onOpen: (Long) -> Unit) {
         }
         return
     }
-    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 16.dp)) {
-        items(artists, key = { it.id }) { a ->
-            Row(
-                Modifier.fillMaxWidth().heightIn(min = 68.dp).clickable { onOpen(a.id) }
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(Icons.Filled.Person, null, tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(32.dp))
-                Spacer(Modifier.width(16.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(a.name, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    val s = if (a.trackCount == 1) "1 canción" else "${a.trackCount} canciones"
-                    Text(s, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    val listState = rememberLazyListState()
+    Box(Modifier.fillMaxSize()) {
+        LazyColumn(
+            state = listState,
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(bottom = 16.dp),
+        ) {
+            items(artists, key = { it.id }) { a ->
+                Row(
+                    Modifier.fillMaxWidth().heightIn(min = 68.dp).clickable { onOpen(a.id) }
+                        .padding(start = 16.dp, end = 24.dp, top = 10.dp, bottom = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(Icons.Filled.Person, null, tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(32.dp))
+                    Spacer(Modifier.width(16.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(a.name, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        val s = if (a.trackCount == 1) "1 canción" else "${a.trackCount} canciones"
+                        Text(s, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
                 }
             }
         }
+        SmartFastScroller(
+            listState = listState,
+            itemCount = artists.size,
+            headerItemCount = 0,
+            labelForIndex = { idx -> FastScrollLabelFormatter.initialOf(artists[idx].name) },
+        )
     }
 }
 
@@ -265,29 +409,42 @@ private fun AlbumsTab(albums: List<AlbumRow>, onOpen: (String, String?) -> Unit)
         }
         return
     }
-    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 16.dp)) {
-        items(albums, key = { "${it.album}|${it.albumArtist}" }) { a ->
-            Row(
-                Modifier.fillMaxWidth().heightIn(min = 72.dp).clickable { onOpen(a.album, a.albumArtist) }
-                    .padding(horizontal = 16.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (a.artPath != null) Artwork(a.artPath, 52.dp)
-                else Icon(Icons.Filled.Album, null, modifier = Modifier.size(52.dp),
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                Spacer(Modifier.width(14.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(a.album, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    val meta = listOfNotNull(
-                        a.albumArtist,
-                        a.year?.toString(),
-                        if (a.trackCount == 1) "1 canción" else "${a.trackCount} canciones",
-                    ).joinToString(" · ")
-                    Text(meta, style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    val listState = rememberLazyListState()
+    Box(Modifier.fillMaxSize()) {
+        LazyColumn(
+            state = listState,
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(bottom = 16.dp),
+        ) {
+            items(albums, key = { "${it.album}|${it.albumArtist}" }) { a ->
+                Row(
+                    Modifier.fillMaxWidth().heightIn(min = 72.dp).clickable { onOpen(a.album, a.albumArtist) }
+                        .padding(start = 16.dp, end = 24.dp, top = 8.dp, bottom = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (a.artPath != null) Artwork(a.artPath, 52.dp)
+                    else Icon(Icons.Filled.Album, null, modifier = Modifier.size(52.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Spacer(Modifier.width(14.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(a.album, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        val meta = listOfNotNull(
+                            a.albumArtist,
+                            a.year?.toString(),
+                            if (a.trackCount == 1) "1 canción" else "${a.trackCount} canciones",
+                        ).joinToString(" · ")
+                        Text(meta, style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
                 }
             }
         }
+        SmartFastScroller(
+            listState = listState,
+            itemCount = albums.size,
+            headerItemCount = 0,
+            labelForIndex = { idx -> FastScrollLabelFormatter.initialOf(albums[idx].album) },
+        )
     }
 }
 
@@ -328,7 +485,14 @@ fun TrackListDetailScreen(
         },
     ) { pad ->
         Box(Modifier.fillMaxSize().padding(pad)) {
-            TracksTab(tracks, currentId, vm, extraSubtitle, onOpenTrackClassify, onRequestExclude)
+            TracksTab(
+                tracks = tracks,
+                currentId = currentId,
+                vm = vm,
+                extraSubtitle = extraSubtitle,
+                onOpenTrackClassify = onOpenTrackClassify,
+                onRequestExclude = onRequestExclude,
+            )
         }
     }
 }

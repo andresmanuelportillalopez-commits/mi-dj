@@ -63,6 +63,7 @@ import com.midj.app.ui.ExcludeTrackDialog
 import com.midj.app.ui.ExclusionsScreen
 import com.midj.app.ui.LibraryScreen
 import com.midj.app.ui.LocalAppStrings
+import com.midj.app.ui.LyricsScreen
 import com.midj.app.ui.MainViewModel
 import com.midj.app.ui.MiniPlayer
 import com.midj.app.ui.PlayerScreen
@@ -364,7 +365,11 @@ private fun MiDjContent(vm: MainViewModel) {
                     onBack = { nav.popBackStack() },
                     onOpenQueue = { nav.navigate("queue") },
                     onOpenEq = { nav.navigate("eq") },
+                    onOpenLyrics = { nav.navigate("lyrics") },
                 )
+            }
+            composable("lyrics") {
+                LyricsScreen(vm = vm, onBack = { nav.popBackStack() })
             }
             composable("queue") {
                 QueueScreen(player = vm.player, onBack = { nav.popBackStack() })

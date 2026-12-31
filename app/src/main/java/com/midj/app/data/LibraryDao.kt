@@ -8,7 +8,14 @@ import androidx.room.Transaction
 import androidx.room.Update
 import kotlinx.coroutines.flow.Flow
 
-data class FileStamp(val id: Long, val uri: String, val size: Long, val lastModified: Long)
+data class FileStamp(
+    val id: Long,
+    val uri: String,
+    val fileName: String,
+    val size: Long,
+    val lastModified: Long,
+    val scannedAt: Long,
+)
 
 @Dao
 interface LibraryDao {
@@ -65,8 +72,11 @@ interface LibraryDao {
     suspend fun artistNames(trackId: Long, role: String): List<String>
 
     // ---------- Escaneo ----------
-    @Query("SELECT id, uri, size, lastModified FROM track")
+    @Query("SELECT id, uri, fileName, size, lastModified, scannedAt FROM track")
     suspend fun stamps(): List<FileStamp>
+
+    @Query("UPDATE track SET uri = :uri, lastModified = :lastModified WHERE id = :id")
+    suspend fun updateTrackLocation(id: Long, uri: String, lastModified: Long)
 
     @Insert
     suspend fun insertTrack(t: TrackEntity): Long

@@ -20,17 +20,19 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         ArtistManualEntity::class,
         ExclusionEntity::class,
         SavedListEntity::class,
+        LyricsEntity::class,
     ],
-    version = 5,
+    version = 6,
     exportSchema = true,
 )
 abstract class AppDatabase : RoomDatabase() {
     abstract fun library(): LibraryDao
     abstract fun classification(): ClassificationDao
     abstract fun dj(): DjDao
+    abstract fun lyrics(): LyricsDao
 
     companion object {
-        const val SCHEMA_VERSION = 5
+        const val SCHEMA_VERSION = 6
 
         val MIGRATION_1_2 = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {
@@ -158,9 +160,29 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * Migración 5 → 6 sin pérdida de datos: conserva intactas todas las canciones, carátulas,
+         * clasificaciones manuales, cachés, exclusiones y listas guardadas; añade `lyrics_cache`.
+         */
+        val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """CREATE TABLE IF NOT EXISTS `lyrics_cache` (
+                        `trackId` INTEGER NOT NULL,
+                        `syncedLyrics` TEXT,
+                        `plainLyrics` TEXT,
+                        `source` TEXT NOT NULL,
+                        `instrumental` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`trackId`)
+                    )"""
+                )
+            }
+        }
+
         fun build(context: Context): AppDatabase =
             Room.databaseBuilder(context, AppDatabase::class.java, "midj.db")
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
                 .build()
     }
 }

@@ -103,17 +103,43 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     // ---------- Biblioteca ----------
     val query = MutableStateFlow("")
 
+    private val librarySortShuffleSeed = MutableStateFlow(System.currentTimeMillis())
+
+    val librarySortConfig: StateFlow<com.midj.core.filter.TrackSortConfig> = combine(
+        midj.settings.librarySortConfig,
+        librarySortShuffleSeed,
+    ) { saved, seed ->
+        saved.copy(shuffleSeed = seed)
+    }.distinctUntilChanged().stateIn(
+        viewModelScope,
+        SharingStarted.Eagerly,
+        com.midj.core.filter.TrackSortConfig(),
+    )
+
     private val allTracks: StateFlow<List<TrackEntity>> =
         dao.tracks().stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
-    val tracks: StateFlow<List<TrackEntity>> = combine(allTracks, query) { list, q ->
+    val tracks: StateFlow<List<TrackEntity>> = combine(allTracks, query, librarySortConfig) { list, q, sort ->
         val n = TextNorm.normalize(q)
-        if (n.isEmpty()) list else list.filter {
+        val filtered = if (n.isEmpty()) list else list.filter {
             TextNorm.normalize(it.title).contains(n) ||
                 TextNorm.normalize(it.artistDisplay).contains(n) ||
                 TextNorm.normalize(it.album ?: "").contains(n)
         }
-    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+        com.midj.core.filter.TrackSortEngine.sort(filtered, sort) { t ->
+            com.midj.core.filter.SortableTrackMeta(
+                id = t.id,
+                title = t.title,
+                artist = t.artistDisplay,
+                album = t.album,
+                year = t.year,
+                durationMs = t.durationMs,
+                addedAt = t.scannedAt,
+                modifiedAt = t.lastModified,
+                trackNumber = t.trackNumber,
+            )
+        }
+    }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     val artists: StateFlow<List<ArtistRow>> = combine(dao.artists(), query) { list, q ->
         val n = TextNorm.normalize(q)
@@ -247,7 +273,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 album = twc.track.album,
                 year = twc.track.year ?: twc.clsDecade,
                 durationMs = twc.track.durationMs,
-                addedAt = twc.track.scannedAt.takeIf { it > 0L } ?: twc.track.lastModified,
+                addedAt = twc.track.scannedAt,
+                modifiedAt = twc.track.lastModified,
+                trackNumber = twc.track.trackNumber,
             )
         }
     }.flowOn(Dispatchers.Default)
@@ -498,6 +526,46 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (cur.field != com.midj.core.filter.TrackSortField.SHUFFLE) {
             viewModelScope.launch {
                 midj.settings.saveSortConfig(
+                    com.midj.core.filter.TrackSortField.SHUFFLE,
+                    cur.direction,
+                    cur.showArtistHeaders,
+                )
+            }
+        }
+    }
+
+    // ---------- Ordenamiento persistente para Biblioteca → Canciones ----------
+    fun setLibrarySortField(field: com.midj.core.filter.TrackSortField) {
+        val cur = librarySortConfig.value
+        val nextDir = if (cur.field == field) cur.direction
+        else when (field) {
+            com.midj.core.filter.TrackSortField.YEAR,
+            com.midj.core.filter.TrackSortField.DATE_ADDED -> com.midj.core.filter.SortDirection.DESC
+            else -> com.midj.core.filter.SortDirection.ASC
+        }
+        if (field == com.midj.core.filter.TrackSortField.SHUFFLE) {
+            librarySortShuffleSeed.value = System.nanoTime()
+        }
+        viewModelScope.launch { midj.settings.saveLibrarySortConfig(field, nextDir, cur.showArtistHeaders) }
+    }
+
+    fun toggleLibrarySortDirection() {
+        val cur = librarySortConfig.value
+        val next = cur.direction.toggle()
+        viewModelScope.launch { midj.settings.saveLibrarySortConfig(cur.field, next, cur.showArtistHeaders) }
+    }
+
+    fun setLibraryShowArtistHeaders(show: Boolean) {
+        val cur = librarySortConfig.value
+        viewModelScope.launch { midj.settings.saveLibrarySortConfig(cur.field, cur.direction, show) }
+    }
+
+    fun reshuffleLibrarySortOrder() {
+        librarySortShuffleSeed.value = System.nanoTime()
+        val cur = librarySortConfig.value
+        if (cur.field != com.midj.core.filter.TrackSortField.SHUFFLE) {
+            viewModelScope.launch {
+                midj.settings.saveLibrarySortConfig(
                     com.midj.core.filter.TrackSortField.SHUFFLE,
                     cur.direction,
                     cur.showArtistHeaders,
@@ -806,6 +874,180 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    // ---------- Letras en tiempo real (Karaoke bajo demanda + LRCLIB + caché Room) ----------
+    data class LyricsUiState(
+        val trackId: Long = -1L,
+        val title: String = "",
+        val artist: String = "",
+        val loading: Boolean = false,
+        val resolution: com.midj.app.lyrics.LyricsResolution? = null,
+        val searchCandidates: List<com.midj.core.lyrics.LyricsCandidate> = emptyList(),
+        val searchBusy: Boolean = false,
+        val searchError: String? = null,
+        val showSearchPicker: Boolean = false,
+        val cleanedQuery: String = "",
+    )
+
+    val lyricsUi = MutableStateFlow(LyricsUiState())
+    private var lyricsJob: kotlinx.coroutines.Job? = null
+
+    /** Carga la letra únicamente bajo demanda cuando el usuario abre la vista de letras. */
+    fun loadLyricsForTrack(trackId: Long, bypassCache: Boolean = false) {
+        if (trackId <= 0L) {
+            lyricsUi.value = LyricsUiState()
+            return
+        }
+        val cur = lyricsUi.value
+        if (!bypassCache && cur.trackId == trackId && !cur.loading && cur.resolution != null) {
+            return
+        }
+        lyricsJob?.cancel()
+        lyricsJob = viewModelScope.launch {
+            val track = withContext(Dispatchers.IO) { dao.track(trackId) }
+            if (track == null) {
+                lyricsUi.value = LyricsUiState(trackId = trackId)
+                return@launch
+            }
+            val defaultQuery = listOf(
+                com.midj.core.lyrics.LyricsQueryCleaner.cleanArtist(track.artistDisplay),
+                com.midj.core.lyrics.LyricsQueryCleaner.cleanTitle(track.title),
+            ).filter { it.isNotBlank() }.joinToString(" ")
+
+            lyricsUi.value = LyricsUiState(
+                trackId = track.id,
+                title = track.title,
+                artist = track.artistDisplay,
+                loading = true,
+                cleanedQuery = defaultQuery,
+            )
+
+            val res = withContext(Dispatchers.IO) {
+                midj.lyrics.loadForTrack(
+                    track = track,
+                    treeUriStr = folderUri.value,
+                    isOnline = isOnline(),
+                    bypassCache = bypassCache,
+                )
+            }
+
+            lyricsUi.value = when (res) {
+                is com.midj.app.lyrics.LyricsResolution.ChooseCandidate -> LyricsUiState(
+                    trackId = track.id,
+                    title = track.title,
+                    artist = track.artistDisplay,
+                    loading = false,
+                    resolution = res,
+                    searchCandidates = res.candidates,
+                    showSearchPicker = true,
+                    cleanedQuery = listOf(res.cleanedArtist, res.cleanedTitle)
+                        .filter { it.isNotBlank() }.joinToString(" "),
+                )
+                else -> LyricsUiState(
+                    trackId = track.id,
+                    title = track.title,
+                    artist = track.artistDisplay,
+                    loading = false,
+                    resolution = res,
+                    cleanedQuery = defaultQuery,
+                )
+            }
+        }
+    }
+
+    fun pickLyricsCandidate(trackId: Long, candidate: com.midj.core.lyrics.LyricsCandidate) {
+        viewModelScope.launch {
+            val ready = withContext(Dispatchers.IO) {
+                midj.lyrics.saveCandidate(
+                    trackId = trackId,
+                    candidate = candidate,
+                    source = com.midj.core.lyrics.LyricsSource.LRCLIB_MANUAL_PICK,
+                )
+            }
+            lyricsUi.value = lyricsUi.value.copy(
+                resolution = ready,
+                showSearchPicker = false,
+                searchError = null,
+            )
+            _events.tryEmit(UndoMessage("Letra guardada en caché local."))
+        }
+    }
+
+    fun searchLyricsAlternatives(trackId: Long, customQuery: String) {
+        val q = customQuery.trim()
+        if (q.isEmpty()) return
+        if (!isOnline()) {
+            lyricsUi.value = lyricsUi.value.copy(
+                showSearchPicker = true,
+                searchBusy = false,
+                searchError = "Sin conexión a internet para buscar en LRCLIB.",
+            )
+            return
+        }
+        viewModelScope.launch {
+            lyricsUi.value = lyricsUi.value.copy(
+                showSearchPicker = true,
+                searchBusy = true,
+                searchError = null,
+                cleanedQuery = q,
+            )
+            val track = withContext(Dispatchers.IO) { dao.track(trackId) }
+            val result = withContext(Dispatchers.IO) {
+                midj.lyrics.searchAlternatives(q, track?.durationMs ?: 0L)
+            }
+            result.onSuccess { list ->
+                lyricsUi.value = lyricsUi.value.copy(
+                    searchBusy = false,
+                    searchCandidates = list,
+                    searchError = if (list.isEmpty()) "No se encontraron resultados en LRCLIB para «$q»." else null,
+                )
+            }.onFailure { err ->
+                lyricsUi.value = lyricsUi.value.copy(
+                    searchBusy = false,
+                    searchError = "Error al consultar LRCLIB: ${err.message ?: "red no disponible"}",
+                )
+            }
+        }
+    }
+
+    fun openLyricsSearchPicker() {
+        val cur = lyricsUi.value
+        lyricsUi.value = cur.copy(showSearchPicker = true)
+        if (cur.searchCandidates.isEmpty() && cur.cleanedQuery.isNotBlank() && !cur.searchBusy) {
+            searchLyricsAlternatives(cur.trackId, cur.cleanedQuery)
+        }
+    }
+
+    fun closeLyricsSearchPicker() {
+        lyricsUi.value = lyricsUi.value.copy(showSearchPicker = false)
+    }
+
+    fun saveManualLyrics(trackId: Long, rawText: String) {
+        viewModelScope.launch {
+            val saved = withContext(Dispatchers.IO) {
+                midj.lyrics.saveManualLyrics(trackId, rawText)
+            }
+            if (saved != null) {
+                lyricsUi.value = lyricsUi.value.copy(
+                    resolution = saved,
+                    showSearchPicker = false,
+                    searchError = null,
+                )
+                val kind = if (saved.parsed.isSynced) "sincronizada (.lrc)" else "en texto plano"
+                _events.tryEmit(UndoMessage("Letra $kind guardada en caché local."))
+            } else {
+                lyricsUi.value = lyricsUi.value.copy(
+                    resolution = com.midj.app.lyrics.LyricsResolution.NotFound(
+                        message = "Letra eliminada de la caché local.",
+                        cleanedTitle = lyricsUi.value.title,
+                        cleanedArtist = lyricsUi.value.artist,
+                    ),
+                    showSearchPicker = false,
+                )
+                _events.tryEmit(UndoMessage("Letra eliminada de la caché."))
+            }
+        }
+    }
+
     private fun isOnline(): Boolean {
         val cm = getApplication<Application>().getSystemService(ConnectivityManager::class.java)
         val caps = cm.getNetworkCapabilities(cm.activeNetwork ?: return false) ?: return false
@@ -815,6 +1057,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private fun todayIso(): String = LocalDate.now().toString()
 
     override fun onCleared() {
+        lyricsJob?.cancel()
         player.release()
         super.onCleared()
     }

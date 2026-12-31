@@ -80,6 +80,7 @@ fun PlayerScreen(
     onBack: () -> Unit,
     onOpenQueue: () -> Unit,
     onOpenEq: () -> Unit,
+    onOpenLyrics: () -> Unit,
 ) {
     val s = LocalAppStrings.current
     val player = vm.player
@@ -143,8 +144,20 @@ fun PlayerScreen(
                 },
                 actions = {
                     IconButton(
+                        onClick = onOpenLyrics,
+                        enabled = state.hasMedia,
+                        modifier = Modifier.size(48.dp),
+                    ) {
+                        Icon(
+                            MiDjIcons.Lyrics,
+                            "Letras",
+                            tint = if (state.hasMedia) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    IconButton(
                         onClick = { vm.setVisualizerEnabled(!appearance.visualizerEnabled) },
-                        modifier = Modifier.size(52.dp),
+                        modifier = Modifier.size(48.dp),
                     ) {
                         Icon(
                             Icons.Filled.GraphicEq,
@@ -276,24 +289,29 @@ fun PlayerScreen(
                     }
                 }
 
-                // Cola + Ecualizador y DSP
+                // Cola + Letras + Ecualizador y DSP
                 Row(
                     Modifier.fillMaxWidth().padding(bottom = 8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    BigButton(
-                        s.queueCount(state.queue.size),
-                        Icons.AutoMirrored.Filled.QueueMusic,
+                    ActionPillButton(
+                        text = "Cola (${state.queue.size})",
+                        icon = Icons.AutoMirrored.Filled.QueueMusic,
                         onClick = onOpenQueue,
                         modifier = Modifier.weight(1f),
-                        tonal = true,
                     )
-                    BigButton(
-                        s.eqDspButton,
-                        MiDjIcons.DspSliders,
+                    ActionPillButton(
+                        text = "Letras",
+                        icon = MiDjIcons.Lyrics,
+                        active = state.hasMedia,
+                        onClick = { if (state.hasMedia) onOpenLyrics() },
+                        modifier = Modifier.weight(0.95f),
+                    )
+                    ActionPillButton(
+                        text = "DSP",
+                        icon = MiDjIcons.DspSliders,
                         onClick = onOpenEq,
-                        modifier = Modifier.weight(1f),
-                        tonal = true,
+                        modifier = Modifier.weight(0.85f),
                     )
                 }
             }
@@ -407,7 +425,7 @@ private fun ClassicBarVisualizer(
 }
 
 /** Extrae un color vibrante dominante de la carátula sin dependencias externas (escalado a 24x24px en IO). */
-private suspend fun extractAmbientColor(
+internal suspend fun extractAmbientColor(
     context: android.content.Context,
     uri: android.net.Uri,
 ): Color? = withContext(Dispatchers.IO) {

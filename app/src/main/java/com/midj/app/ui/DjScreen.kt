@@ -23,6 +23,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -156,7 +157,14 @@ fun DjScreen(
             },
         )
 
-        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 20.dp)) {
+        val listState = rememberLazyListState()
+        val hasQuerySummary = query.isNotBlank() || effective.yearExpression.isNotBlank() ||
+            effective.excludeArtists.isNotEmpty() || effective.excludeGenres.isNotEmpty()
+        val djHeaderCount = 2 + (if (savedLists.isNotEmpty()) 1 else 0) +
+            (if (hasQuerySummary) 1 else 0) + (if (filtered.isNotEmpty()) 1 else 0)
+
+        Box(Modifier.weight(1f).fillMaxWidth()) {
+        LazyColumn(state = listState, modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 20.dp)) {
             // Barra de orden por texto, voz y botón destacado «Rueda DJ» (100% sin conexión)
             item(key = "dj_query_bar") {
                 Column(
@@ -557,6 +565,31 @@ fun DjScreen(
                     )
                 }
             }
+        }
+        SmartFastScroller(
+            listState = listState,
+            itemCount = filtered.size,
+            headerItemCount = djHeaderCount,
+            labelForIndex = { idx ->
+                val twc = filtered[idx]
+                com.midj.core.filter.FastScrollLabelFormatter.labelForTrack(
+                    meta = com.midj.core.filter.SortableTrackMeta(
+                        id = twc.track.id,
+                        title = twc.track.title,
+                        artist = twc.track.artistDisplay,
+                        album = twc.track.album,
+                        year = twc.track.year ?: twc.clsDecade,
+                        durationMs = twc.track.durationMs,
+                        addedAt = twc.track.scannedAt,
+                        modifiedAt = twc.track.lastModified,
+                        trackNumber = twc.track.trackNumber,
+                    ),
+                    field = sortConfig.field,
+                    index = idx,
+                    english = s.isEnglish,
+                )
+            },
+        )
         }
     }
 
