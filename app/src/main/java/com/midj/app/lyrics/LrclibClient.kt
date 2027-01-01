@@ -1,5 +1,7 @@
 package com.midj.app.lyrics
 
+import com.midj.core.lyrics.LrcParser
+import com.midj.core.lyrics.LrclibCandidateScorer
 import com.midj.core.lyrics.LyricsCandidate
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -19,8 +21,12 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
- * Cliente REST nativo para LRCLIB (`https://lrclib.net/api/get` y `/api/search`).
- * Sin claves de API, sin WebView y sin configuración del usuario.
+ * Cliente REST nativo para LRCLIB (`https://lrclib.net/api/get` y `/api/search`) — Pulsar v1.5:
+ *  - Paso 1 (`/api/get` exacto): envía `track_name`, `artist_name`, `album_name` y `duration` exacta;
+ *    solo acepta automáticamente si devuelve letra sincronizada válida (`.lrc`) coherente con la duración.
+ *  - Paso 2 (`/api/search` con puntaje estricto): ordena con [LrclibCandidateScorer] priorizando
+ *    `syncedLyrics`, diferencia de duración (`<= 2 s` máx., `3–5 s` media, `> 6 s` penalizada)
+ *    y coincidencia limpia de título y artista.
  */
 class LrclibClient(
     private val http: OkHttpClient = OkHttpClient.Builder()
@@ -31,14 +37,15 @@ class LrclibClient(
     private val json = Json { ignoreUnknownKeys = true }
 
     companion object {
-        private const val USER_AGENT = "MiDJ/1.2 (Android; local music player)"
+        private const val USER_AGENT = "Pulsar/1.5 (Android; local music player)"
+        private const val EXACT_MAX_DURATION_DRIFT_SEC = 4
     }
 
     /**
-     * Consulta exacta en `/api/get` con título y artista limpios.
-     * Intenta primero con álbum y duración (si están disponibles) y luego sin álbum si devuelve 404.
+     * Paso 1: Consulta exacta en `/api/get` enviando `track_name`, `artist_name`, `album_name` y `duration`.
+     * Devuelve el candidato únicamente si trae letra sincronizada válida y duración coherente.
      */
-    fun getExact(
+    fun getExactSynced(
         trackName: String,
         artistName: String,
         albumName: String?,
@@ -46,22 +53,21 @@ class LrclibClient(
     ): LyricsCandidate? {
         if (trackName.isBlank() || artistName.isBlank()) return null
 
-        // 1. Intento completo (con álbum y duración si existen)
+        // 1A. Intento completo con álbum y duración exacta
         if (!albumName.isNullOrBlank()) {
             val full = queryGetEndpoint(trackName, artistName, albumName, durationSec)
-            if (full != null && full.hasAnyLyrics) return full
+            if (isValidExactSynced(full, durationSec)) return full
         }
 
-        // 2. Intento sin álbum (evita fallos cuando el álbum es recopilación o distinto en LRCLIB)
+        // 1B. Intento sin álbum (conservando duración exacta para evitar versiones En Vivo / Radio Edit)
         val noAlbum = queryGetEndpoint(trackName, artistName, null, durationSec)
-        if (noAlbum != null && noAlbum.hasAnyLyrics) return noAlbum
+        if (isValidExactSynced(noAlbum, durationSec)) return noAlbum
 
         return null
     }
 
     /**
-     * Búsqueda de respaldo en `/api/search`.
-     * Devuelve candidatos ordenados priorizando letras sincronizadas (.lrc) y duración cercana.
+     * Paso 2: Búsqueda en `/api/search` ordenada estrictamente con [LrclibCandidateScorer].
      */
     fun search(
         trackName: String,
@@ -90,17 +96,44 @@ class LrclibClient(
             querySearchEndpoint(url)
         }
 
-        return rankCandidates(rawResults, durationSec)
+        return LrclibCandidateScorer.rank(
+            candidates = rawResults,
+            targetTitle = cleanTrack,
+            targetArtist = cleanArtist,
+            targetDurationSec = durationSec,
+        )
     }
 
-    /** Búsqueda manual libre desde la UI (cuando el usuario corrige el texto de búsqueda). */
-    fun searchFree(query: String, durationSec: Int? = null): List<LyricsCandidate> {
+    /** Búsqueda manual libre desde la UI (lupa), ordenada también por duración y coincidencia limpia. */
+    fun searchFree(
+        query: String,
+        durationSec: Int? = null,
+        targetTitle: String = "",
+        targetArtist: String = "",
+    ): List<LyricsCandidate> {
         val clean = query.trim()
         if (clean.isEmpty()) return emptyList()
         val url = "https://lrclib.net/api/search".toHttpUrl().newBuilder()
             .addQueryParameter("q", clean)
             .build()
-        return rankCandidates(querySearchEndpoint(url), durationSec)
+        val effectiveTitle = targetTitle.ifBlank { clean }
+        return LrclibCandidateScorer.rank(
+            candidates = querySearchEndpoint(url),
+            targetTitle = effectiveTitle,
+            targetArtist = targetArtist,
+            targetDurationSec = durationSec,
+        )
+    }
+
+    private fun isValidExactSynced(cand: LyricsCandidate?, targetDurationSec: Int?): Boolean {
+        if (cand == null || !cand.hasSynced) return false
+        val parsed = LrcParser.parse(cand.syncedLyrics)
+        if (!parsed.isSynced || parsed.lines.isEmpty()) return false
+        val dur = cand.durationSec
+        if (targetDurationSec != null && targetDurationSec > 0 && dur != null && dur > 0) {
+            if (abs(dur - targetDurationSec) > EXACT_MAX_DURATION_DRIFT_SEC) return false
+        }
+        return true
     }
 
     private fun queryGetEndpoint(
@@ -170,19 +203,4 @@ class LrclibClient(
             instrumental = instrumental,
         )
     }
-
-    private fun rankCandidates(list: List<LyricsCandidate>, targetDurationSec: Int?): List<LyricsCandidate> =
-        list.distinctBy { it.id }
-            .sortedWith(
-                compareByDescending<LyricsCandidate> { it.hasSynced }
-                    .thenBy { cand ->
-                        val dur = cand.durationSec
-                        if (targetDurationSec != null && targetDurationSec > 0 && dur != null) {
-                            abs(dur - targetDurationSec)
-                        } else {
-                            9999
-                        }
-                    }
-            )
-            .take(15)
 }

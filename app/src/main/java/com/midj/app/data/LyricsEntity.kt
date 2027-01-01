@@ -23,6 +23,7 @@ data class LyricsEntity(
     val instrumental: Boolean = false,
     val updatedAt: Long,
     @ColumnInfo(defaultValue = "0") val offsetMs: Long = 0L,
+    @ColumnInfo(defaultValue = "0") val isManualSelection: Boolean = false,
 )
 
 @Dao

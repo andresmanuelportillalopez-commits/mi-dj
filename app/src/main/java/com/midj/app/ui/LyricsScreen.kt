@@ -51,6 +51,8 @@ import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.AssistChipDefaults
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -60,6 +62,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
@@ -67,6 +71,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -244,22 +249,25 @@ fun LyricsScreen(
         )
     }
 
+    var showSyncSheet by remember { mutableStateOf(false) }
+
     val effectiveSweepFraction = remember(
         timeline.activeIndex,
         timeline.sweepFraction,
+        timeline.singingDurationMs,
         positionMs,
         songAudio.vocalActivity,
         songAudio.isActive,
         appearance.karaokeElasticSweep,
         playerState.isPlaying,
     ) {
-        val lineDurationMs = (timeline.phraseElapsedMs + timeline.phraseRemainingMs).coerceAtLeast(300L)
+        val singingDurMs = timeline.singingDurationMs.coerceAtLeast(300L)
         val useElastic = appearance.karaokeElasticSweep && songAudio.isActive && playerState.isPlaying
         elasticSweep.update(
             lineIndex = timeline.activeIndex,
             baseFraction = timeline.sweepFraction,
             positionMs = positionMs,
-            lineDurationMs = lineDurationMs,
+            lineDurationMs = singingDurMs,
             vocalActivity = songAudio.vocalActivity,
             enabled = useElastic,
         )
@@ -288,20 +296,22 @@ fun LyricsScreen(
     }
 
     // Si estamos en Modo Estudio Pro y no está abierto el selector de búsqueda ni cargando
-    val showStudioLayout = isStudioMode &&
+    val studioReady = if (
+        isStudioMode &&
         currentTrackId > 0L &&
         !ui.loading &&
         !ui.showSearchPicker &&
         readyResolution != null &&
         !readyResolution.parsed.instrumental
+    ) readyResolution else null
 
-    if (showStudioLayout && readyResolution != null) {
+    if (studioReady != null) {
         KaraokeStudioProView(
             trackId = currentTrackId,
             title = playerState.title,
             artist = playerState.artist,
             artworkUri = playerState.artworkUri,
-            parsed = readyResolution.parsed,
+            parsed = studioReady.parsed,
             timeline = timeline,
             sweepFraction = effectiveSweepFraction,
             offsetMs = currentOffsetMs,
@@ -333,8 +343,7 @@ fun LyricsScreen(
                 vm.setKaraokeMicSensitivity(pct)
             },
             onToggleMic = ::toggleStudioMic,
-            onAdjustOffset = { delta -> vm.adjustLyricsOffset(currentTrackId, delta) },
-            onResetOffset = { vm.setLyricsOffset(currentTrackId, 0L) },
+            onOpenSyncSheet = { showSyncSheet = true },
             onApplyAutoSync = ::applyAutoSync,
         )
     } else {
@@ -434,7 +443,7 @@ fun LyricsScreen(
                                     offsetMs = currentOffsetMs,
                                     accentColor = accentColor,
                                     onMinus = { vm.adjustLyricsOffset(currentTrackId, -500L) },
-                                    onReset = { vm.setLyricsOffset(currentTrackId, 0L) },
+                                    onOpenSheet = { showSyncSheet = true },
                                     onPlus = { vm.adjustLyricsOffset(currentTrackId, 500L) },
                                 )
                             }
@@ -552,6 +561,32 @@ fun LyricsScreen(
         }
     }
 
+    if (showSyncSheet && currentTrackId > 0L && syncedLines.isNotEmpty()) {
+        val firstSung = remember(syncedLines) { KaraokeTimeline.firstSungLine(syncedLines) }
+        val visibleSung = remember(syncedLines, timeline.activeIndex) {
+            val idx = timeline.activeIndex
+            val cur = if (idx >= 0) syncedLines.getOrNull(idx)?.takeIf { it.text.isNotBlank() } else null
+            cur ?: syncedLines.drop((idx + 1).coerceAtLeast(0)).firstOrNull { it.text.isNotBlank() }
+        }
+        SyncOffsetQuickSheet(
+            offsetMs = currentOffsetMs,
+            positionMs = positionMs,
+            firstSungLine = firstSung,
+            visibleSungLine = visibleSung?.takeIf { firstSung == null || it.timeMs != firstSung.timeMs },
+            autoSyncDeltaMs = autoSyncDeltaMs,
+            accentColor = accentColor,
+            onAdjust = { delta -> vm.adjustLyricsOffset(currentTrackId, delta) },
+            onReset = { vm.setLyricsOffset(currentTrackId, 0L) },
+            onTapToSync = { targetLineTimeMs ->
+                vm.applyTapToSync(currentTrackId, targetLineTimeMs, player.positionMs)
+                autoSyncDeltaMs = null
+                autoSyncEstimator.reset()
+            },
+            onApplyAutoSync = ::applyAutoSync,
+            onDismiss = { showSyncSheet = false },
+        )
+    }
+
     if (showManualEditor && currentTrackId > 0L) {
         val currentRaw = readyResolution?.let { r -> r.rawSynced ?: r.rawPlain }.orEmpty()
         ManualLyricsDialog(
@@ -563,6 +598,229 @@ fun LyricsScreen(
             },
             onDismiss = { showManualEditor = false },
         )
+    }
+}
+
+/**
+ * Panel rápido de Sincronía + Tap-to-Sync (Pulsar v1.5):
+ *  - Se abre sin pausar la música sobre fondo AMOLED `#0F1215` con borde `1.dp` `#1F2429`.
+ *  - Controles rápidos `-1.0 s`, `-0.5 s`, `0.0 s`, `+0.5 s`, `+1.0 s` guardados al instante en Room.
+ *  - Botón destacado en `accentColor`: «Sincronizar ahora (1.ª frase)» + opción rápida para el verso visible.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SyncOffsetQuickSheet(
+    offsetMs: Long,
+    positionMs: Long,
+    firstSungLine: LrcLine?,
+    visibleSungLine: LrcLine?,
+    autoSyncDeltaMs: Long?,
+    accentColor: Color,
+    onAdjust: (Long) -> Unit,
+    onReset: () -> Unit,
+    onTapToSync: (Long) -> Unit,
+    onApplyAutoSync: (Long) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = Color(0xFF0F1215),
+        contentColor = Color.White,
+        dragHandle = {
+            Box(
+                Modifier
+                    .padding(vertical = 10.dp)
+                    .size(width = 36.dp, height = 4.dp)
+                    .clip(RoundedCornerShape(2.dp))
+                    .background(Color(0xFF2B3138))
+            )
+        },
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 18.dp, vertical = 4.dp)
+                .padding(bottom = 18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            // Encabezado con desfase actual y tiempo en vivo
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column {
+                    Text(
+                        text = "Sincronía en vivo",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White,
+                    )
+                    Text(
+                        text = "La música sigue sonando · Reproduciendo ${LrcParser.formatTimestamp(positionMs)}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color(0xFF9CA3AF),
+                    )
+                }
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = accentColor.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, accentColor.copy(alpha = 0.55f)),
+                ) {
+                    Text(
+                        text = formatOffsetSeconds(offsetMs),
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = accentColor,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    )
+                }
+            }
+
+            // Fila de 5 controles rápidos: -1.0s, -0.5s, 0.0s, +0.5s, +1.0s
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = Color(0xFF0A0D10),
+                border = BorderStroke(1.dp, Color(0xFF1F2429)),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    SyncStepChip("−1.0s", accentColor, Modifier.weight(1f)) { onAdjust(-1_000L) }
+                    SyncStepChip("−0.5s", accentColor, Modifier.weight(1f)) { onAdjust(-500L) }
+                    SyncStepChip(
+                        label = "0.0s",
+                        accentColor = accentColor,
+                        modifier = Modifier.weight(1f),
+                        highlighted = offsetMs == 0L,
+                        onClick = onReset,
+                    )
+                    SyncStepChip("+0.5s", accentColor, Modifier.weight(1f)) { onAdjust(500L) }
+                    SyncStepChip("+1.0s", accentColor, Modifier.weight(1f)) { onAdjust(1_000L) }
+                }
+            }
+
+            // Botón destacado Tap-to-Sync (1.ª frase)
+            if (firstSungLine != null) {
+                Button(
+                    onClick = { onTapToSync(firstSungLine.timeMs) },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = accentColor,
+                        contentColor = Color(0xFF050507),
+                    ),
+                    shape = RoundedCornerShape(14.dp),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 13.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            text = "Sincronizar ahora (1.ª frase)",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Text(
+                            text = "${LrcParser.formatTimestamp(firstSungLine.timeMs)} · «${firstSungLine.text}»",
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            color = Color(0xFF050507).copy(alpha = 0.78f),
+                        )
+                    }
+                }
+            }
+
+            // Opción rápida para sincronizar el verso visible (si es distinto de la 1.ª frase)
+            if (visibleSungLine != null) {
+                OutlinedButton(
+                    onClick = { onTapToSync(visibleSungLine.timeMs) },
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, Color(0xFF1F2429)),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = Color(0xFF14181D),
+                        contentColor = Color.White,
+                    ),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 11.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            text = "Sincronizar verso visible ahora",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = accentColor,
+                        )
+                        Text(
+                            text = "${LrcParser.formatTimestamp(visibleSungLine.timeMs)} · «${visibleSungLine.text}»",
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            color = Color(0xFF9CA3AF),
+                        )
+                    }
+                }
+            }
+
+            // Sugerencia opcional de Auto-Sincronía DSP si está disponible
+            if (autoSyncDeltaMs != null) {
+                val compactAuto = formatOffsetSeconds(autoSyncDeltaMs)
+                OutlinedButton(
+                    onClick = { onApplyAutoSync(autoSyncDeltaMs) },
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, accentColor.copy(alpha = 0.55f)),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = "Aplicar sugerencia Auto DSP ($compactAuto)",
+                        color = accentColor,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SyncStepChip(
+    label: String,
+    accentColor: Color,
+    modifier: Modifier = Modifier,
+    highlighted: Boolean = false,
+    onClick: () -> Unit,
+) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(10.dp),
+        color = if (highlighted) accentColor.copy(alpha = 0.18f) else Color(0xFF14181D),
+        border = BorderStroke(
+            1.dp,
+            if (highlighted) accentColor.copy(alpha = 0.65f) else Color(0xFF1F2429),
+        ),
+        modifier = modifier.height(38.dp),
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Text(
+                text = label,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+                color = if (highlighted) accentColor else Color.White,
+                maxLines = 1,
+            )
+        }
     }
 }
 
@@ -617,7 +875,7 @@ private fun CompactSyncOffsetBar(
     offsetMs: Long,
     accentColor: Color,
     onMinus: () -> Unit,
-    onReset: () -> Unit,
+    onOpenSheet: () -> Unit,
     onPlus: () -> Unit,
 ) {
     Surface(
@@ -646,7 +904,7 @@ private fun CompactSyncOffsetBar(
                 color = if (offsetMs != 0L) accentColor else MaterialTheme.colorScheme.onSurface,
                 modifier = Modifier
                     .clip(RoundedCornerShape(8.dp))
-                    .clickable(onClick = onReset)
+                    .clickable(onClick = onOpenSheet)
                     .padding(horizontal = 5.dp, vertical = 4.dp),
             )
             Text(

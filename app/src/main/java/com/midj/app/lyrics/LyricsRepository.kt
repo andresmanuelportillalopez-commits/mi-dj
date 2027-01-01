@@ -20,6 +20,7 @@ sealed class LyricsResolution {
         val rawPlain: String?,
         val source: LyricsSource,
         val offsetMs: Long = 0L,
+        val isManualSelection: Boolean = false,
     ) : LyricsResolution()
 
     data class ChooseCandidate(
@@ -37,12 +38,13 @@ sealed class LyricsResolution {
 }
 
 /**
- * Repositorio nativo de letras en cascada (solo bajo demanda al abrir la vista de letras):
- *  1. Caché local en Room (`lyrics_cache`) -> carga instantánea sin internet (con `offsetMs`).
- *  2. Archivo `.lrc` hermano en la misma carpeta SAF (solo lectura) -> se guarda en Room al instante.
- *  3. LRCLIB `/api/get` con título y artista limpios -> si coincide exacto, se guarda en Room.
- *  4. LRCLIB `/api/search` -> devuelve candidatos para que el usuario elija y se guarde en Room.
- *  5. Respaldo manual ("Pegar / Editar letra") para canciones locales o raras.
+ * Repositorio nativo de letras en cascada (Pulsar v1.5):
+ *  1. Selección manual fijada (`isManualSelection == true`) en Room -> manda siempre y jamás se sobrescribe.
+ *  2. Caché local en Room (`lyrics_cache`) -> carga instantánea sin internet (con `offsetMs`).
+ *  3. Archivo `.lrc` hermano en la misma carpeta SAF (solo lectura) -> se guarda en Room al instante.
+ *  4. LRCLIB Paso 1 (`/api/get` exacto con álbum y duración) -> si trae letra sincronizada válida, se guarda.
+ *  5. LRCLIB Paso 2 (`/api/search` con puntaje estricto por duración y coincidencia limpia).
+ *  6. Respaldo manual ("Pegar / Editar letra") guardado con `isManualSelection = true`.
  */
 class LyricsRepository(
     private val context: Context,
@@ -50,6 +52,10 @@ class LyricsRepository(
     private val client: LrclibClient = LrclibClient(),
 ) {
     private val lyricsDao = db.lyrics()
+
+    companion object {
+        const val MAX_OFFSET_MS = 120_000L
+    }
 
     suspend fun loadForTrack(
         track: TrackEntity,
@@ -60,22 +66,23 @@ class LyricsRepository(
         val cleanedTitle = LyricsQueryCleaner.cleanTitle(track.title)
         val cleanedArtist = LyricsQueryCleaner.cleanArtist(track.artistDisplay)
         val cleanedAlbum = LyricsQueryCleaner.cleanAlbum(track.album)
-        val durationSec = if (track.durationMs > 0L) (track.durationMs / 1000L).toInt() else null
+        val durationSec = if (track.durationMs > 0L) ((track.durationMs + 500L) / 1000L).toInt() else null
 
-        // 1. Caché local Room
-        if (!bypassCache) {
-            val cached = lyricsDao.get(track.id)
-            if (cached != null) {
-                val parsed = LrcParser.parse(cached.syncedLyrics, cached.plainLyrics, cached.instrumental)
-                if (!parsed.isEmpty || cached.instrumental) {
-                    return LyricsResolution.Ready(
-                        parsed = parsed,
-                        rawSynced = cached.syncedLyrics,
-                        rawPlain = cached.plainLyrics,
-                        source = LyricsSource.fromName(cached.source),
-                        offsetMs = cached.offsetMs,
-                    )
-                }
+        // 1. Revisar Room primero: si existe selección manual fijada (`isManualSelection == true`),
+        //    ÚSALA SIEMPRE y jamás lances búsqueda automática que la sobrescriba.
+        val cached = lyricsDao.get(track.id)
+        if (cached != null) {
+            val parsed = LrcParser.parse(cached.syncedLyrics, cached.plainLyrics, cached.instrumental)
+            val hasContent = !parsed.isEmpty || cached.instrumental
+            if (hasContent && (cached.isManualSelection || !bypassCache)) {
+                return LyricsResolution.Ready(
+                    parsed = parsed,
+                    rawSynced = cached.syncedLyrics,
+                    rawPlain = cached.plainLyrics,
+                    source = LyricsSource.fromName(cached.source),
+                    offsetMs = cached.offsetMs,
+                    isManualSelection = cached.isManualSelection,
+                )
             }
         }
 
@@ -93,6 +100,7 @@ class LyricsRepository(
                         instrumental = false,
                         updatedAt = System.currentTimeMillis(),
                         offsetMs = 0L,
+                        isManualSelection = false,
                     )
                     lyricsDao.upsert(entity)
                     return LyricsResolution.Ready(
@@ -101,6 +109,7 @@ class LyricsRepository(
                         rawPlain = entity.plainLyrics,
                         source = LyricsSource.LOCAL_LRC,
                         offsetMs = 0L,
+                        isManualSelection = false,
                     )
                 }
             }
@@ -116,16 +125,21 @@ class LyricsRepository(
             )
         }
 
-        // 4. Consulta exacta en LRCLIB (/api/get)
+        // 4. Paso 1: Consulta exacta en LRCLIB (`/api/get` con track_name, artist_name, album_name y duration)
         val exact = runCatching {
-            client.getExact(cleanedTitle, cleanedArtist, cleanedAlbum, durationSec)
+            client.getExactSynced(cleanedTitle, cleanedArtist, cleanedAlbum, durationSec)
         }.getOrNull()
 
-        if (exact != null && exact.hasAnyLyrics) {
-            return saveCandidate(track.id, exact, LyricsSource.LRCLIB_AUTO)
+        if (exact != null && exact.hasSynced) {
+            return saveCandidate(
+                trackId = track.id,
+                candidate = exact,
+                source = LyricsSource.LRCLIB_AUTO,
+                isManualSelection = false,
+            )
         }
 
-        // 5. Respaldo en LRCLIB (/api/search) para elegir la versión correcta
+        // 5. Paso 2: Respaldo en LRCLIB (`/api/search`) ordenado estrictamente por duración y coincidencia limpia
         val candidates = runCatching {
             client.search(cleanedTitle, cleanedArtist, durationSec)
         }.getOrElse { err ->
@@ -151,20 +165,32 @@ class LyricsRepository(
         )
     }
 
-    /** Búsqueda manual en LRCLIB (p. ej. al pulsar «Buscar otras versiones» o editar el título). */
+    /** Búsqueda manual en LRCLIB (lupa), ordenada estrictamente por duración y coincidencia limpia. */
     suspend fun searchAlternatives(
         query: String,
         durationMs: Long,
+        targetTitle: String = "",
+        targetArtist: String = "",
     ): Result<List<LyricsCandidate>> = runCatching {
-        val durationSec = if (durationMs > 0L) (durationMs / 1000L).toInt() else null
-        client.searchFree(query, durationSec)
+        val durationSec = if (durationMs > 0L) ((durationMs + 500L) / 1000L).toInt() else null
+        client.searchFree(
+            query = query,
+            durationSec = durationSec,
+            targetTitle = targetTitle,
+            targetArtist = targetArtist,
+        )
     }
 
-    /** Guarda en caché local el candidato elegido por el usuario desde `/api/search`. */
+    /**
+     * Guarda en caché local el candidato elegido de LRCLIB.
+     * Cuando el usuario elige manualmente desde el buscador (`LRCLIB_MANUAL_PICK`), fija
+     * `isManualSelection = true` para que nunca sea sobrescrito automáticamente.
+     */
     suspend fun saveCandidate(
         trackId: Long,
         candidate: LyricsCandidate,
         source: LyricsSource = LyricsSource.LRCLIB_MANUAL_PICK,
+        isManualSelection: Boolean = (source == LyricsSource.LRCLIB_MANUAL_PICK || source == LyricsSource.USER_MANUAL),
     ): LyricsResolution.Ready {
         val entity = LyricsEntity(
             trackId = trackId,
@@ -174,6 +200,7 @@ class LyricsRepository(
             instrumental = candidate.instrumental,
             updatedAt = System.currentTimeMillis(),
             offsetMs = 0L,
+            isManualSelection = isManualSelection,
         )
         lyricsDao.upsert(entity)
         val parsed = LrcParser.parse(entity.syncedLyrics, entity.plainLyrics, entity.instrumental)
@@ -183,10 +210,11 @@ class LyricsRepository(
             rawPlain = entity.plainLyrics,
             source = source,
             offsetMs = 0L,
+            isManualSelection = isManualSelection,
         )
     }
 
-    /** Guarda texto plano o `.lrc` pegado/editado manualmente por el usuario en caché local. */
+    /** Guarda texto plano o `.lrc` pegado/editado manualmente por el usuario con `isManualSelection = true`. */
     suspend fun saveManualLyrics(trackId: Long, rawText: String): LyricsResolution.Ready? {
         val clean = rawText.trim()
         if (clean.isEmpty()) {
@@ -203,6 +231,7 @@ class LyricsRepository(
             instrumental = false,
             updatedAt = System.currentTimeMillis(),
             offsetMs = prevOffset,
+            isManualSelection = true,
         )
         lyricsDao.upsert(entity)
         return LyricsResolution.Ready(
@@ -211,12 +240,13 @@ class LyricsRepository(
             rawPlain = entity.plainLyrics,
             source = LyricsSource.USER_MANUAL,
             offsetMs = prevOffset,
+            isManualSelection = true,
         )
     }
 
-    /** Persiste la sincronía fina (`offsetMs`) por canción en Room. */
+    /** Persiste la sincronía fina (`offsetMs`) por canción en Room (sin límite de ±2.5 s). */
     suspend fun updateOffset(trackId: Long, offsetMs: Long) {
-        val clamped = offsetMs.coerceIn(-30_000L, 30_000L)
+        val clamped = offsetMs.coerceIn(-MAX_OFFSET_MS, MAX_OFFSET_MS)
         lyricsDao.updateOffset(trackId, clamped, System.currentTimeMillis())
     }
 

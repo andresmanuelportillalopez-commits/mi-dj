@@ -25,12 +25,18 @@ data class KaraokeTimelineState(
     val showLeadInDots: Boolean,
     val leadInProgress: Float,
     val pauseMarkersMs: List<Long>,
+    /** Duración estimada real de canto para la frase activa (ritmo silábico, ms). */
+    val singingDurationMs: Long = 0L,
 )
 
 object KaraokeTimeline {
 
     const val LONG_PAUSE_THRESHOLD_MS = 4_000L
     const val WAVEFORM_PAUSE_MARKER_MS = 6_000L
+    const val SYLLABIC_CHARS_PER_SECOND = 12.5
+    const val MIN_SINGING_DURATION_MS = 900L
+    const val MAX_LINE_WINDOW_RATIO = 0.92
+    private val MULTI_SPACE = Regex("""\s+""")
 
     /** Calcula todos los indicadores de sincronía y pausas vocales para un instante dado. */
     fun compute(
@@ -53,6 +59,7 @@ object KaraokeTimeline {
                 showLeadInDots = false,
                 leadInProgress = 0f,
                 pauseMarkersMs = emptyList(),
+                singingDurationMs = 0L,
             )
         }
 
@@ -86,6 +93,7 @@ object KaraokeTimeline {
                 showLeadInDots = showDots,
                 leadInProgress = leadInProg,
                 pauseMarkersMs = pauseMarkers,
+                singingDurationMs = 0L,
             )
         }
 
@@ -127,6 +135,9 @@ object KaraokeTimeline {
             else -> findNextUpcomingPauseMs(lines, effectivePos)
         }
 
+        val singingDurMs = if (currentLine.text.isBlank()) 0L
+        else estimateSingingDurationMs(currentLine.text, lineDurMs)
+
         val sweepFraction = if (currentLine.text.isBlank()) 0f
         else computeSweepFraction(currentLine, lineEndMs, effectivePos)
 
@@ -142,12 +153,33 @@ object KaraokeTimeline {
             showLeadInDots = showDots,
             leadInProgress = leadInProg,
             pauseMarkersMs = pauseMarkers,
+            singingDurationMs = singingDurMs,
         )
     }
 
     /**
+     * Estima la duración real de canto (`singingDurationMs`) para una línea sin timestamps por palabra:
+     *  - Ritmo silábico base ~12.5 caracteres/segundo sobre el texto limpio.
+     *  - Mínimo `900 ms` (salvo que el hueco al siguiente verso sea aún más corto).
+     *  - Nunca supera el `92 %` del tiempo disponible hasta el siguiente verso para asegurar que
+     *    el verso llegue al 100 % iluminado antes de cambiar de línea.
+     */
+    fun estimateSingingDurationMs(rawText: String, availableGapMs: Long): Long {
+        val clean = rawText.trim().replace(MULTI_SPACE, " ")
+        val maxWindowMs = (availableGapMs.coerceAtLeast(200L) * MAX_LINE_WINDOW_RATIO)
+            .toLong()
+            .coerceAtLeast(150L)
+        if (clean.isEmpty()) return maxWindowMs
+        val rawEstMs = ((clean.length / SYLLABIC_CHARS_PER_SECOND) * 1_000.0).toLong()
+        val withFloor = rawEstMs.coerceAtLeast(MIN_SINGING_DURATION_MS)
+        return minOf(withFloor, maxWindowMs)
+    }
+
+    /**
      * Calcula el avance horizontal de barrido (`0f..1f`) para la línea activa.
-     * Si el `.lrc` trae timestamps por palabra/sílaba, interpola con ellos; si no, usa la duración de línea.
+     *  - Si el `.lrc` incluye timestamps por palabra/sílaba (`<mm:ss.xx>`), los usa exactos.
+     *  - Si solo tiene timestamp de línea, pinta sobre [estimateSingingDurationMs] para que la frase
+     *    termine de iluminarse al 100 % al acabar de cantarse y permanezca encendida en la pausa.
      */
     fun computeSweepFraction(line: LrcLine, lineEndMs: Long, effectivePosMs: Long): Float {
         if (line.words.size >= 2) {
@@ -168,9 +200,24 @@ object KaraokeTimeline {
                 charsBefore += w.text.length
             }
         }
-        val dur = (lineEndMs - line.timeMs).coerceAtLeast(250L)
-        return ((effectivePosMs - line.timeMs).toFloat() / dur.toFloat()).coerceIn(0f, 1f)
+        val availableGapMs = (lineEndMs - line.timeMs).coerceAtLeast(200L)
+        val singingDurMs = estimateSingingDurationMs(line.text, availableGapMs).coerceAtLeast(150L)
+        return ((effectivePosMs - line.timeMs).toFloat() / singingDurMs.toFloat()).coerceIn(0f, 1f)
     }
+
+    /**
+     * Calcula el `offsetMs` exacto para **Tap-to-Sync** respetando la convención del proyecto
+     * (`effectivePositionMs = positionMs + offsetMs`), sin límite artificial de ±2.5 s.
+     *
+     * Ejemplo: si la 1.ª frase en el `.lrc` es `00:15.0` (15,000 ms) y el cantante entra en
+     * `00:10.0` (10,000 ms), devuelve `+5,000 ms` para que `10,000 + 5,000 == 15,000`.
+     */
+    fun computeTapToSyncOffset(targetLineTimeMs: Long, currentPositionMs: Long): Long =
+        targetLineTimeMs - currentPositionMs
+
+    /** Devuelve la primera línea cantada (no vacía) del LRC, o `null` si no existe. */
+    fun firstSungLine(lines: List<LrcLine>): LrcLine? =
+        lines.firstOrNull { it.text.isNotBlank() }
 
     /** Devuelve los timestamps donde comienzan pausas instrumentales > 6000 ms para la onda de tiempo. */
     fun findPauseMarkers(lines: List<LrcLine>): List<Long> {

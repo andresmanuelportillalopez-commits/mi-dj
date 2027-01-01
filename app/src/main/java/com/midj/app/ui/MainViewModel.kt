@@ -1014,6 +1014,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     trackId = trackId,
                     candidate = candidate,
                     source = com.midj.core.lyrics.LyricsSource.LRCLIB_MANUAL_PICK,
+                    isManualSelection = true,
                 )
             }
             lyricsUi.value = lyricsUi.value.copy(
@@ -1021,7 +1022,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 showSearchPicker = false,
                 searchError = null,
             )
-            _events.tryEmit(UndoMessage("Letra guardada en caché local."))
+            _events.tryEmit(UndoMessage("Letra fijada en caché local (protegida)."))
         }
     }
 
@@ -1045,7 +1046,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             )
             val track = withContext(Dispatchers.IO) { dao.track(trackId) }
             val result = withContext(Dispatchers.IO) {
-                midj.lyrics.searchAlternatives(q, track?.durationMs ?: 0L)
+                midj.lyrics.searchAlternatives(
+                    query = q,
+                    durationMs = track?.durationMs ?: 0L,
+                    targetTitle = track?.title.orEmpty(),
+                    targetArtist = track?.artistDisplay.orEmpty(),
+                )
             }
             result.onSuccess { list ->
                 lyricsUi.value = lyricsUi.value.copy(
@@ -1086,7 +1092,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     searchError = null,
                 )
                 val kind = if (saved.parsed.isSynced) "sincronizada (.lrc)" else "en texto plano"
-                _events.tryEmit(UndoMessage("Letra $kind guardada en caché local."))
+                _events.tryEmit(UndoMessage("Letra $kind fijada en caché local."))
             } else {
                 lyricsUi.value = lyricsUi.value.copy(
                     resolution = com.midj.app.lyrics.LyricsResolution.NotFound(
@@ -1101,22 +1107,33 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** Ajusta la sincronía fina (`-500 ms` / `+500 ms`) y la guarda automáticamente por canción en Room. */
+    /** Ajusta la sincronía fina y la guarda automáticamente por canción en Room. */
     fun adjustLyricsOffset(trackId: Long, deltaMs: Long) {
         val ready = lyricsUi.value.resolution as? com.midj.app.lyrics.LyricsResolution.Ready ?: return
         if (lyricsUi.value.trackId != trackId) return
-        val next = (ready.offsetMs + deltaMs).coerceIn(-30_000L, 30_000L)
+        val maxOff = com.midj.app.lyrics.LyricsRepository.MAX_OFFSET_MS
+        val next = (ready.offsetMs + deltaMs).coerceIn(-maxOff, maxOff)
         setLyricsOffset(trackId, next)
     }
 
     fun setLyricsOffset(trackId: Long, newOffsetMs: Long) {
         val ready = lyricsUi.value.resolution as? com.midj.app.lyrics.LyricsResolution.Ready ?: return
         if (lyricsUi.value.trackId != trackId) return
-        val clamped = newOffsetMs.coerceIn(-30_000L, 30_000L)
+        val maxOff = com.midj.app.lyrics.LyricsRepository.MAX_OFFSET_MS
+        val clamped = newOffsetMs.coerceIn(-maxOff, maxOff)
         lyricsUi.value = lyricsUi.value.copy(resolution = ready.copy(offsetMs = clamped))
         viewModelScope.launch(Dispatchers.IO) {
             midj.lyrics.updateOffset(trackId, clamped)
         }
+    }
+
+    /** Tap-to-Sync: calcula el offset exacto sin límite de ±2.5 s y lo guarda al instante en Room. */
+    fun applyTapToSync(trackId: Long, targetLineTimeMs: Long, currentPositionMs: Long) {
+        val exactOffset = com.midj.core.lyrics.KaraokeTimeline.computeTapToSyncOffset(
+            targetLineTimeMs = targetLineTimeMs,
+            currentPositionMs = currentPositionMs,
+        )
+        setLyricsOffset(trackId, exactOffset)
     }
 
     private fun isOnline(): Boolean {

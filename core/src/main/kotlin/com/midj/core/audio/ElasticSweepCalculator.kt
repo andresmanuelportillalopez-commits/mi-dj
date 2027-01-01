@@ -17,9 +17,9 @@ import kotlin.math.sqrt
 class ElasticSweepCalculator {
 
     companion object {
-        const val MIN_SPEED_MULTIPLIER = 0.60f
-        const val MAX_SPEED_MULTIPLIER = 1.35f
-        private const val MAX_DRIFT_AT_START = 0.16f
+        const val MIN_SPEED_MULTIPLIER = 0.78f
+        const val MAX_SPEED_MULTIPLIER = 1.22f
+        private const val MAX_DRIFT_AT_START = 0.08f
     }
 
     private var lastLineIndex: Int = -2
@@ -36,13 +36,9 @@ class ElasticSweepCalculator {
 
     /**
      * Calcula el nuevo progreso elástico (`0f..1f`) para el verso actual.
-     *
-     * @param lineIndex Índice de la línea activa en el LRC.
-     * @param baseFraction Fracción lineal/por-palabra calculada por `KaraokeTimeline` (`0f..1f`).
-     * @param positionMs Posición actual de reproducción (ms).
-     * @param lineDurationMs Duración estimada de la línea actual (ms).
-     * @param vocalActivity Actividad vocal instantánea de la canción (`0f..1f`).
-     * @param enabled Si es `false`, devuelve directamente [baseFraction] acotado en `0f..1f`.
+     *  - Respira suavemente con la actividad vocal (`0.85x..1.25x`) sin frenar agresivamente.
+     *  - Nunca se queda atrás en el tramo final (`>= 0.88`): siempre llega al `100 %` antes de
+     *    cambiar de verso para no dejar palabras sin pintar.
      */
     fun update(
         lineIndex: Int,
@@ -77,7 +73,7 @@ class ElasticSweepCalculator {
             return linear
         }
 
-        if (linear >= 0.995f) {
+        if (linear >= 0.99f) {
             lastPositionMs = positionMs
             lastBaseFraction = linear
             elasticProgress = 1f
@@ -89,10 +85,12 @@ class ElasticSweepCalculator {
         val speed = MIN_SPEED_MULTIPLIER + vad * (MAX_SPEED_MULTIPLIER - MIN_SPEED_MULTIPLIER)
         val rawStep = (dtMs.toFloat() / safeDur.toFloat()).coerceAtLeast(0f) * speed
 
-        // Envolvente elástica que permite respirar en el cuerpo de la frase y converge a 1.0 al final
-        val maxDrift = MAX_DRIFT_AT_START * (1f - linear)
-        val lo = (linear - maxDrift).coerceIn(0f, 1f)
-        val hi = (linear + maxDrift).coerceIn(0f, 1f)
+        // Envolvente suave: permite leve respiración en el cuerpo y garantiza nunca quedarse atrás al cerrar
+        val tailProgress = ((linear - 0.88f) / 0.12f).coerceIn(0f, 1f)
+        val maxBehind = MAX_DRIFT_AT_START * (1f - tailProgress) * (1f - linear)
+        val maxAhead = MAX_DRIFT_AT_START * (1f - linear)
+        val lo = (linear - maxBehind).coerceIn(0f, 1f)
+        val hi = (linear + maxAhead).coerceIn(0f, 1f)
 
         val candidate = (elasticProgress + rawStep).coerceIn(lo, hi)
         // Garantía absoluta de monotonicidad creciente y acotación en 0..1

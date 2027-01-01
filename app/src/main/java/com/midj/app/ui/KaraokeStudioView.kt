@@ -49,8 +49,6 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -281,8 +279,7 @@ fun KaraokeStudioProView(
     onMusicVolumeChange: (Float) -> Unit,
     onMicSensitivityChange: (Int) -> Unit,
     onToggleMic: () -> Unit,
-    onAdjustOffset: (Long) -> Unit,
-    onResetOffset: () -> Unit,
+    onOpenSyncSheet: () -> Unit,
     onApplyAutoSync: (Long) -> Unit,
 ) {
     val accent = LocalAccentColor.current
@@ -759,8 +756,7 @@ fun KaraokeStudioProView(
             autoSyncDeltaMs = autoSyncDeltaMs,
             accentColor = accent,
             onToggleMic = onToggleMic,
-            onAdjustOffset = onAdjustOffset,
-            onResetOffset = onResetOffset,
+            onOpenSyncSheet = onOpenSyncSheet,
             onApplyAutoSync = onApplyAutoSync,
             modifier = Modifier
                 .fillMaxWidth()
@@ -1147,13 +1143,10 @@ private fun VocalTunerPanel(
     autoSyncDeltaMs: Long?,
     accentColor: Color,
     onToggleMic: () -> Unit,
-    onAdjustOffset: (Long) -> Unit,
-    onResetOffset: () -> Unit,
+    onOpenSyncSheet: () -> Unit,
     onApplyAutoSync: (Long) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    var showSyncMenu by remember { mutableStateOf(false) }
-
     Surface(
         shape = RoundedCornerShape(14.dp),
         color = StudioCardBg,
@@ -1256,12 +1249,12 @@ private fun VocalTunerPanel(
                 }
             }
 
-            // Centro-derecha (weight 0.85f): SINCRONÍA + chip discreto "Auto: +0.5s" si hay sugerencia clara
+            // Centro-derecha (weight 0.85f): SINCRONÍA (tocar abre panel rápido + Tap-to-Sync sin pausar música)
             Box(
                 modifier = Modifier
                     .weight(0.85f)
                     .clip(RoundedCornerShape(8.dp))
-                    .clickable { showSyncMenu = true }
+                    .clickable(onClick = onOpenSyncSheet)
                     .padding(vertical = 2.dp),
                 contentAlignment = Alignment.Center,
             ) {
@@ -1276,7 +1269,7 @@ private fun VocalTunerPanel(
                             fontSize = 15.sp,
                             lineHeight = 16.sp,
                             fontWeight = FontWeight.Bold,
-                            color = Color.White,
+                            color = if (offsetMs != 0L) accentColor else Color.White,
                             fontFeatureSettings = "tnum",
                         ),
                         maxLines = 1,
@@ -1301,29 +1294,6 @@ private fun VocalTunerPanel(
                             )
                         }
                     }
-                }
-                DropdownMenu(
-                    expanded = showSyncMenu,
-                    onDismissRequest = { showSyncMenu = false },
-                ) {
-                    if (autoSyncDeltaMs != null) {
-                        DropdownMenuItem(
-                            text = { Text("Aplicar Auto (${formatOffsetSeconds(autoSyncDeltaMs)})", color = accentColor) },
-                            onClick = { onApplyAutoSync(autoSyncDeltaMs); showSyncMenu = false },
-                        )
-                    }
-                    DropdownMenuItem(
-                        text = { Text("−0.5 s (retrasar letra)") },
-                        onClick = { onAdjustOffset(-500L) },
-                    )
-                    DropdownMenuItem(
-                        text = { Text("0.0 s (restablecer)") },
-                        onClick = { onResetOffset(); showSyncMenu = false },
-                    )
-                    DropdownMenuItem(
-                        text = { Text("+0.5 s (adelantar letra)") },
-                        onClick = { onAdjustOffset(500L) },
-                    )
                 }
             }
 
