@@ -5,7 +5,8 @@ enum class LyricsSource(val labelEs: String) {
     LOCAL_LRC("Archivo .lrc local"),
     LRCLIB_AUTO("LRCLIB (automático)"),
     LRCLIB_MANUAL_PICK("LRCLIB (seleccionada)"),
-    USER_MANUAL("Guardada manualmente");
+    USER_MANUAL("Guardada manualmente"),
+    AI_CTC_ALIGNED("IA Offline (palabra por palabra)");
 
     companion object {
         fun fromName(raw: String?): LyricsSource =
@@ -17,6 +18,17 @@ enum class LyricsSource(val labelEs: String) {
 data class LrcWord(
     val timeMs: Long,
     val text: String,
+    /** Marca de fin explícita en ms (si existe, permite pausas reales entre palabras). */
+    val endTimeMs: Long? = null,
+) {
+    val startMs: Long get() = timeMs
+}
+
+/** Palabra resuelta con inicio y fin exactos `[startMs, endMs]` para tinción viva en tiempo real. */
+data class TimedWord(
+    val text: String,
+    val startMs: Long,
+    val endMs: Long,
 )
 
 /** Una línea de letra sincronizada con marca temporal en milisegundos. */
@@ -24,7 +36,33 @@ data class LrcLine(
     val timeMs: Long,
     val text: String,
     val words: List<LrcWord> = emptyList(),
-)
+) {
+    /**
+     * Convierte las marcas [words] en [TimedWord] con `[startMs, endMs]` resueltos:
+     *  - Si una palabra trae `endTimeMs` explícito (p. ej. generado por CTC Forced Aligner),
+     *    lo respeta intacto preservando pausas intermedias dentro de la frase.
+     *  - Si no trae `endTimeMs`, usa el inicio de la siguiente palabra o [lineEndMs].
+     */
+    fun resolveTimedWords(lineEndMs: Long): List<TimedWord> {
+        if (words.isEmpty()) return emptyList()
+        val out = ArrayList<TimedWord>(words.size)
+        for (i in words.indices) {
+            val w = words[i]
+            val cleanText = w.text.trim()
+            if (cleanText.isEmpty()) continue
+            val nextStart = words.getOrNull(i + 1)?.timeMs ?: lineEndMs
+            val resolvedEnd = (w.endTimeMs ?: nextStart)
+                .coerceAtLeast(w.timeMs + 40L)
+                .coerceAtMost(maxOf(nextStart, w.timeMs + 40L))
+            out += TimedWord(
+                text = cleanText,
+                startMs = w.timeMs,
+                endMs = resolvedEnd,
+            )
+        }
+        return out
+    }
+}
 
 /** Resultado listo para renderizar en modo Karaoke (.lrc) o texto plano. */
 data class ParsedLyrics(

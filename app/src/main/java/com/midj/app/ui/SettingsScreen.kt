@@ -32,6 +32,7 @@ import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DeleteSweep
@@ -54,6 +55,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
@@ -79,6 +81,10 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.midj.app.ai.ModelInstallStatus
+import com.midj.app.ai.ModelSlotState
+import com.midj.app.ai.OnnxModelSlot
 import com.midj.app.data.AppFontScale
 import com.midj.app.data.AppLanguage
 import com.midj.app.data.CoverStyle
@@ -87,10 +93,10 @@ import com.midj.core.theme.AccentMode
 import kotlin.math.roundToInt
 
 /**
- * Pantalla de Ajustes reorganizada en 4 bloques claros (Pulsar v1.3):
+ * Pantalla de Ajustes reorganizada en 4 bloques claros (Pulsar v1.3–v1.6):
  *  1. Apariencia y Tema
  *  2. Reproducción y Notificaciones
- *  3. Karaoke y Letras
+ *  3. Karaoke y Letras (incluye Motores IA Offline ONNX y caché LRU de stems)
  *  4. Biblioteca y Clasificación
  */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -100,6 +106,8 @@ fun SettingsScreen(
     onPickFolder: () -> Unit,
     onExportCorrections: () -> Unit,
     onImportCorrections: () -> Unit,
+    onImportVocalOnnx: () -> Unit,
+    onImportCtcOnnx: () -> Unit = {},
     onOpenBulkExport: () -> Unit,
     onOpenBulkImport: () -> Unit,
     onOpenEq: () -> Unit,
@@ -116,6 +124,8 @@ fun SettingsScreen(
     val reviewCount by vm.reviewCount.collectAsState()
     val lyricsCacheCount by vm.lyricsCacheCount.collectAsState()
     val ai by vm.aiSettings.collectAsState()
+    val aiModels by vm.aiModels.collectAsState()
+    val stemCache by vm.stemCache.collectAsState()
     val appearance by vm.appearance.collectAsState()
     val dspState by vm.equalizer.state.collectAsState()
     val backupMsg by vm.backupStatus.collectAsState()
@@ -127,6 +137,7 @@ fun SettingsScreen(
     var mbContactDraft by remember(ai.mbContact) { mutableStateOf(ai.mbContact) }
     var showAdvancedClassification by rememberSaveable { mutableStateOf(false) }
     var showClearLyricsDialog by remember { mutableStateOf(false) }
+    var showClearStemsDialog by remember { mutableStateOf(false) }
 
     val pm = context.getSystemService(PowerManager::class.java)
     val ignoringBattery = pm.isIgnoringBatteryOptimizations(context.packageName)
@@ -405,6 +416,78 @@ fun SettingsScreen(
                         valueRange = 0f..350f,
                         modifier = Modifier.fillMaxWidth(),
                     )
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                // Tarjeta «Motores IA Offline (ONNX)» — descarga única bajo demanda, nunca en el APK
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = Color(0xFF0A0D10),
+                    border = BorderStroke(1.dp, Color(0xFF1F2429)),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                Icons.Filled.AutoAwesome,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Column {
+                                Text(
+                                    "Motores IA Offline (ONNX)",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                                Text(
+                                    "Se descargan una sola vez a tu teléfono. Jamás modifican tus archivos .flac.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+
+                        aiModels.forEach { slotState ->
+                            OnnxModelSlotCard(
+                                state = slotState,
+                                onDownload = { vm.downloadAiModel(slotState.slot) },
+                                onCancel = { vm.cancelAiModelDownload(slotState.slot) },
+                                onDelete = { vm.deleteAiModel(slotState.slot) },
+                                onImportLocal = when (slotState.slot) {
+                                    OnnxModelSlot.VOCAL_SEPARATOR -> onImportVocalOnnx
+                                    OnnxModelSlot.WORD_ALIGNER_CTC -> onImportCtcOnnx
+                                },
+                            )
+                        }
+
+                        HorizontalDivider(color = Color(0xFF1F2429))
+
+                        Text(
+                            if (stemCache.songCount == 0) {
+                                "Pistas separadas en caché: 0/${stemCache.maxSongs} (LRU automático)."
+                            } else {
+                                "Pistas separadas en caché: ${stemCache.songCount}/${stemCache.maxSongs} canciones · ${stemCache.sizeMbLabel} (LRU automático)."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        BigButton(
+                            "Limpiar pistas separadas (${stemCache.songCount})",
+                            Icons.Filled.DeleteSweep,
+                            onClick = { if (stemCache.songCount > 0) showClearStemsDialog = true },
+                            modifier = Modifier.fillMaxWidth(),
+                            tonal = true,
+                        )
+                    }
                 }
 
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -705,6 +788,30 @@ fun SettingsScreen(
             },
         )
     }
+
+    if (showClearStemsDialog) {
+        AlertDialog(
+            onDismissRequest = { showClearStemsDialog = false },
+            title = { Text("¿Limpiar pistas separadas?") },
+            text = {
+                Text(
+                    "Se eliminarán las ${stemCache.songCount} pistas separadas (${stemCache.sizeMbLabel}) de la caché privada. Tus archivos originales .flac nunca se tocan.",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        vm.clearAllSeparatedStems()
+                        showClearStemsDialog = false
+                    },
+                ) { Text("Limpiar") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearStemsDialog = false }) { Text("Cancelar") }
+            },
+        )
+    }
 }
 
 @Composable
@@ -841,5 +948,133 @@ private fun SettingsSwitchRow(
             )
         }
         Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}
+
+@Composable
+private fun OnnxModelSlotCard(
+    state: ModelSlotState,
+    onDownload: () -> Unit,
+    onCancel: () -> Unit,
+    onDelete: () -> Unit,
+    onImportLocal: (() -> Unit)?,
+) {
+    val accent = MaterialTheme.colorScheme.primary
+    val (badgeText, badgeColor) = when (state.status) {
+        ModelInstallStatus.READY -> "Listo offline" to accent
+        ModelInstallStatus.DOWNLOADING -> "Descargando ${(state.progress * 100f).roundToInt()} %" to accent
+        ModelInstallStatus.VERIFYING -> "Verificando ONNX…" to accent
+        ModelInstallStatus.COMING_SOON -> "Parte 2" to MaterialTheme.colorScheme.onSurfaceVariant
+        ModelInstallStatus.ERROR -> "Error" to Color(0xFFFF5A5F)
+        ModelInstallStatus.NOT_DOWNLOADED -> "No descargado" to MaterialTheme.colorScheme.onSurfaceVariant
+    }
+
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = Color(0xFF0F1215),
+        border = BorderStroke(
+            1.dp,
+            if (state.status == ModelInstallStatus.READY) accent.copy(alpha = 0.45f) else Color(0xFF1F2429),
+        ),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = state.slot.titleEs,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.White,
+                    modifier = Modifier.weight(1f).padding(end = 8.dp),
+                )
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = badgeColor.copy(alpha = 0.16f),
+                    border = BorderStroke(0.75.dp, badgeColor.copy(alpha = 0.6f)),
+                ) {
+                    Text(
+                        text = badgeText,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = badgeColor,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                    )
+                }
+            }
+
+            Text(
+                text = "${state.slot.descriptionEs} (${state.sizeMbLabel})",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
+            if (state.status == ModelInstallStatus.DOWNLOADING || state.status == ModelInstallStatus.VERIFYING) {
+                LinearProgressIndicator(
+                    progress = { state.progress.coerceIn(0f, 1f) },
+                    color = accent,
+                    trackColor = Color(0xFF1F2429),
+                    modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)),
+                )
+            }
+
+            if (state.errorMessage != null) {
+                Text(
+                    text = state.errorMessage,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Color(0xFFFF5A5F),
+                )
+            }
+
+            when (state.status) {
+                ModelInstallStatus.NOT_DOWNLOADED, ModelInstallStatus.ERROR -> {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        BigButton(
+                            text = "Descargar (${state.sizeMbLabel})",
+                            icon = Icons.Filled.Download,
+                            onClick = onDownload,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (onImportLocal != null) {
+                            BigButton(
+                                text = "Archivo .onnx",
+                                icon = Icons.Filled.FolderOpen,
+                                onClick = onImportLocal,
+                                modifier = Modifier.weight(0.85f),
+                                tonal = true,
+                            )
+                        }
+                    }
+                }
+                ModelInstallStatus.DOWNLOADING, ModelInstallStatus.VERIFYING -> {
+                    BigButton(
+                        text = "Cancelar descarga",
+                        icon = Icons.Filled.Close,
+                        onClick = onCancel,
+                        modifier = Modifier.fillMaxWidth(),
+                        tonal = true,
+                    )
+                }
+                ModelInstallStatus.READY -> {
+                    BigButton(
+                        text = "Eliminar modelo (${state.sizeMbLabel})",
+                        icon = Icons.Filled.Delete,
+                        onClick = onDelete,
+                        modifier = Modifier.fillMaxWidth(),
+                        tonal = true,
+                    )
+                }
+                ModelInstallStatus.COMING_SOON -> Unit
+            }
+        }
     }
 }

@@ -177,32 +177,42 @@ object KaraokeTimeline {
 
     /**
      * Calcula el avance horizontal de barrido (`0f..1f`) para la línea activa.
-     *  - Si el `.lrc` incluye timestamps por palabra/sílaba (`<mm:ss.xx>`), los usa exactos.
-     *  - Si solo tiene timestamp de línea, pinta sobre [estimateSingingDurationMs] para que la frase
-     *    termine de iluminarse al 100 % al acabar de cantarse y permanezca encendida en la pausa.
+     *  - Si el `.lrc` incluye timestamps por palabra (`<mm:ss.xx>`), respeta `[startMs, endMs]`
+     *    exactos: si hay pausa intermedia entre palabras, el progreso se congela limpiamente al
+     *    final de la palabra anterior hasta que inicia la siguiente.
+     *  - Si solo tiene timestamp de línea, pinta sobre [estimateSingingDurationMs].
      */
     fun computeSweepFraction(line: LrcLine, lineEndMs: Long, effectivePosMs: Long): Float {
         if (line.words.size >= 2) {
-            val totalChars = line.words.sumOf { it.text.length }.coerceAtLeast(1)
-            var charsBefore = 0
-            for (i in line.words.indices) {
-                val w = line.words[i]
-                val wEnd = line.words.getOrNull(i + 1)?.timeMs ?: lineEndMs
-                if (effectivePosMs < w.timeMs) {
-                    return (charsBefore.toFloat() / totalChars.toFloat()).coerceIn(0f, 1f)
-                }
-                if (effectivePosMs <= wEnd || i == line.words.lastIndex) {
-                    val dur = (wEnd - w.timeMs).coerceAtLeast(80L)
-                    val localFrac = ((effectivePosMs - w.timeMs).toFloat() / dur.toFloat()).coerceIn(0f, 1f)
-                    val covered = charsBefore + w.text.length * localFrac
-                    return (covered / totalChars.toFloat()).coerceIn(0f, 1f)
-                }
-                charsBefore += w.text.length
-            }
+            val timed = line.resolveTimedWords(lineEndMs)
+            return computeTimedWordsSweepFraction(timed, effectivePosMs)
         }
         val availableGapMs = (lineEndMs - line.timeMs).coerceAtLeast(200L)
         val singingDurMs = estimateSingingDurationMs(line.text, availableGapMs).coerceAtLeast(150L)
         return ((effectivePosMs - line.timeMs).toFloat() / singingDurMs.toFloat()).coerceIn(0f, 1f)
+    }
+
+    /** Progreso individual (`0f..1f`) de una palabra exacta `[startMs, endMs]` en [effectivePosMs]. */
+    fun computeWordFill(word: TimedWord, effectivePosMs: Long): Float {
+        if (effectivePosMs < word.startMs) return 0f
+        if (effectivePosMs >= word.endMs) return 1f
+        val dur = (word.endMs - word.startMs).coerceAtLeast(40L)
+        return ((effectivePosMs - word.startMs).toFloat() / dur.toFloat()).coerceIn(0f, 1f)
+    }
+
+    /**
+     * Progreso global (`0f..1f`) ponderado por caracteres sobre palabras `[startMs, endMs]`:
+     * se detiene exactamente al terminar una palabra durante pausas intermedias y retoma al iniciar la siguiente.
+     */
+    fun computeTimedWordsSweepFraction(words: List<TimedWord>, effectivePosMs: Long): Float {
+        if (words.isEmpty()) return 0f
+        val totalChars = words.sumOf { it.text.length }.coerceAtLeast(1)
+        var coveredChars = 0f
+        for (w in words) {
+            val fill = computeWordFill(w, effectivePosMs)
+            coveredChars += w.text.length * fill
+        }
+        return (coveredChars / totalChars.toFloat()).coerceIn(0f, 1f)
     }
 
     /**

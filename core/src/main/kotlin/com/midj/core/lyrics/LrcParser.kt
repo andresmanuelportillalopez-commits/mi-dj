@@ -123,6 +123,45 @@ object LrcParser {
         return "%02d:%02d".format(totalSec / 60L, totalSec % 60L)
     }
 
+    /** Formatea milisegundos en formato Enhanced LRC `mm:ss.xx` (centésimas de segundo). */
+    fun formatEnhancedTime(ms: Long): String {
+        val safe = ms.coerceAtLeast(0L)
+        val totalCentis = (safe + 5L) / 10L
+        val centis = totalCentis % 100L
+        val totalSec = totalCentis / 100L
+        val sec = totalSec % 60L
+        val min = totalSec / 60L
+        return "%02d:%02d.%02d".format(min, sec, centis)
+    }
+
+    /**
+     * Serializa líneas sincronizadas a formato **Enhanced LRC**:
+     * `[mm:ss.xx] <mm:ss.xx>palabra1<mm:ss.xx> <mm:ss.xx>palabra2<mm:ss.xx>`
+     * preservando tildes, `ñ`, puntuación y pausas exactas entre palabras.
+     */
+    fun serializeEnhancedLrc(lines: List<LrcLine>): String {
+        val sb = StringBuilder()
+        for ((idx, line) in lines.withIndex()) {
+            if (idx > 0) sb.append('\n')
+            sb.append('[').append(formatEnhancedTime(line.timeMs)).append(']')
+            if (line.words.isNotEmpty()) {
+                sb.append(' ')
+                line.words.forEachIndexed { wIdx, w ->
+                    if (wIdx > 0) sb.append(' ')
+                    val wordText = w.text.trim()
+                    sb.append('<').append(formatEnhancedTime(w.timeMs)).append('>').append(wordText)
+                    val endMs = w.endTimeMs
+                    if (endMs != null && endMs >= w.timeMs) {
+                        sb.append('<').append(formatEnhancedTime(endMs)).append('>')
+                    }
+                }
+            } else if (line.text.isNotBlank()) {
+                sb.append(line.text.trim())
+            }
+        }
+        return sb.toString()
+    }
+
     private val WORD_TIME_CAPTURE = Regex("""<(\d{1,3}):(\d{2})(?:[\.:](\d{1,3}))?>""")
 
     private fun parseWordTimestamps(rawBody: String, offsetMs: Long): List<LrcWord> {
@@ -144,7 +183,17 @@ object LrcParser {
             val endIdx = if (i + 1 < matches.size) matches[i + 1].range.first else rawBody.length
             val chunk = rawBody.substring(startIdx, endIdx)
             val ts = (min * 60_000L + sec * 1000L + fracMs - offsetMs).coerceAtLeast(0L)
-            if (chunk.isNotEmpty()) out += LrcWord(timeMs = ts, text = chunk)
+            if (chunk.isBlank()) {
+                // Etiqueta de cierre `<endMs>` tras la palabra anterior (preserva pausas entre palabras)
+                if (out.isNotEmpty()) {
+                    val prev = out[out.lastIndex]
+                    if (prev.endTimeMs == null && ts >= prev.timeMs) {
+                        out[out.lastIndex] = prev.copy(endTimeMs = ts)
+                    }
+                }
+            } else {
+                out += LrcWord(timeMs = ts, text = chunk.trim())
+            }
         }
         return out
     }

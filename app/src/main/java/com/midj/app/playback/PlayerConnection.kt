@@ -3,10 +3,12 @@ package com.midj.app.playback
 import android.content.ComponentName
 import android.content.Context
 import android.net.Uri
+import android.os.Bundle
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
+import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionToken
 import com.midj.app.data.TrackEntity
 import kotlinx.coroutines.CoroutineScope
@@ -36,10 +38,18 @@ data class PlayerUiState(
 
 fun TrackEntity.toMediaItem(): MediaItem {
     val u = Uri.parse(uri)
+    val extras = Bundle().apply {
+        putString(PlaybackService.EXTRA_ORIGINAL_URI, uri)
+    }
     return MediaItem.Builder()
         .setMediaId(id.toString())
         .setUri(u)
-        .setRequestMetadata(MediaItem.RequestMetadata.Builder().setMediaUri(u).build())
+        .setRequestMetadata(
+            MediaItem.RequestMetadata.Builder()
+                .setMediaUri(u)
+                .setExtras(extras)
+                .build()
+        )
         .setMediaMetadata(
             MediaMetadata.Builder()
                 .setTitle(title)
@@ -139,6 +149,20 @@ class PlayerConnection(private val context: Context, scope: CoroutineScope) {
         controller?.volume = clamped
         _state.value = _state.value.copy(musicVolume = clamped)
     }
+
+    /** Alterna entre la pista original y el flujo dual sincronizado de stems en el mismo segundo. */
+    fun setKaraokeStemMode(trackId: Long, enabled: Boolean) {
+        val c = controller ?: return
+        val args = Bundle().apply {
+            putLong(PlaybackService.EXTRA_TRACK_ID, trackId)
+            putBoolean(PlaybackService.EXTRA_STEM_ENABLED, enabled)
+        }
+        c.sendCustomCommand(
+            SessionCommand(PlaybackService.ACTION_SET_KARAOKE_STEM_MODE, Bundle.EMPTY),
+            args,
+        )
+    }
+
     fun jumpTo(index: Int) { controller?.run { seekTo(index, 0L); play() } }
     fun move(from: Int, to: Int) {
         val c = controller ?: return

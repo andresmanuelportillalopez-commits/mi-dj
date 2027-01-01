@@ -1,0 +1,297 @@
+package com.midj.core.lyrics
+
+import kotlin.math.exp
+import kotlin.math.ln
+import kotlin.math.roundToLong
+
+/**
+ * Motor puro de **Alineación Forzada CTC (Viterbi / Programación Dinámica)** en `:core` (Pulsar v1.6):
+ *  - Normaliza la letra conservando el mapeo exacto a cada palabra original (con soporte completo
+ *    para español e inglés: `á, é, í, ó, ú, ü, ñ`, apóstrofes y signos de puntuación).
+ *  - Dada una matriz `logProbs[T][V]` (de Wav2Vec2 / MMS-300M CTC sobre `vocals.wav` a `16,000 Hz`),
+ *    encuentra la ruta óptima de Viterbi sobre la secuencia intercalada con *blank* CTC y asigna
+ *    `[startMs, endMs]` exactos a **cada palabra** de cada línea, preservando pausas reales.
+ *  - Serializa directamente a formato **Enhanced LRC** (`[mm:ss.xx] <mm:ss.xx>palabra<mm:ss.xx>`).
+ */
+object CtcViterbiAligner {
+
+    const val DEFAULT_FRAME_DURATION_MS = 20.0 // Wav2Vec2 / MMS stride = 320 muestras a 16 kHz
+
+    private val WHITESPACE = Regex("""\s+""")
+
+    /** Resultado de una línea alineada palabra por palabra. */
+    data class AlignedLine(
+        val originalText: String,
+        val words: List<TimedWord>,
+    ) {
+        fun toLrcLine(fallbackTimeMs: Long = 0L): LrcLine {
+            val start = words.firstOrNull()?.startMs ?: fallbackTimeMs
+            return LrcLine(
+                timeMs = start,
+                text = originalText,
+                words = words.map { LrcWord(timeMs = it.startMs, text = it.text, endTimeMs = it.endMs) },
+            )
+        }
+    }
+
+    private data class WordTokenSpec(
+        val lineIndex: Int,
+        val originalWord: String,
+        val tokenStartIdx: Int,
+        val tokenEndIdxExclusive: Int,
+    )
+
+    /**
+     * Alinea una lista de líneas de texto (o una sola frase) contra `logProbs[T][V]`.
+     *
+     * @param rawLines Líneas de letra en orden cronológico.
+     * @param logProbs Matriz `[T][V]` de log-probabilidades por fotograma.
+     * @param vocab Mapa token -> índice de vocabulario (ej. `"a" -> 5`, `"ñ" -> 28`, `"|" -> 4`).
+     * @param blankId Índice del token *blank* CTC (`0` por defecto en Wav2Vec2/MMS).
+     * @param frameDurationMs Duración de cada fotograma en ms (`20.0` a 16 kHz con stride 320).
+     * @param baseOffsetMs Desplazamiento base en ms del fragmento de audio analizado.
+     */
+    fun alignLines(
+        rawLines: List<String>,
+        logProbs: Array<FloatArray>,
+        vocab: Map<String, Int>,
+        blankId: Int = 0,
+        frameDurationMs: Double = DEFAULT_FRAME_DURATION_MS,
+        baseOffsetMs: Long = 0L,
+    ): List<AlignedLine> {
+        val tCount = logProbs.size
+        if (rawLines.isEmpty() || tCount == 0) return emptyList()
+        val vCount = logProbs[0].size
+        if (vCount <= 0) return emptyList()
+
+        val normVocab = HashMap<String, Int>(vocab.size)
+        for ((k, v) in vocab) {
+            if (v in 0 until vCount) {
+                normVocab[k.lowercase()] = v
+            }
+        }
+        val delimiterId = normVocab["|"] ?: normVocab[" "] ?: normVocab["_"]
+
+        // 1. Construir secuencia de tokens CTC preservando el mapeo exacto a cada palabra original
+        val targetTokens = ArrayList<Int>()
+        val wordSpecs = ArrayList<WordTokenSpec>()
+        val nonEmptyLines = rawLines.map { it.trim() }
+
+        for ((lineIdx, lineText) in nonEmptyLines.withIndex()) {
+            if (lineText.isEmpty()) continue
+            val words = lineText.split(WHITESPACE).filter { it.isNotEmpty() }
+            for (w in words) {
+                val tokensForWord = tokenizeWord(w, normVocab)
+                if (tokensForWord.isEmpty()) {
+                    // Palabra puramente simbólica (ej. "♪"): conservar con rango vacío para interpolar
+                    wordSpecs += WordTokenSpec(
+                        lineIndex = lineIdx,
+                        originalWord = w,
+                        tokenStartIdx = targetTokens.size,
+                        tokenEndIdxExclusive = targetTokens.size,
+                    )
+                    continue
+                }
+                if (targetTokens.isNotEmpty() && delimiterId != null) {
+                    targetTokens += delimiterId
+                }
+                val startToken = targetTokens.size
+                targetTokens.addAll(tokensForWord)
+                val endToken = targetTokens.size
+                wordSpecs += WordTokenSpec(
+                    lineIndex = lineIdx,
+                    originalWord = w,
+                    tokenStartIdx = startToken,
+                    tokenEndIdxExclusive = endToken,
+                )
+            }
+        }
+
+        if (targetTokens.isEmpty()) {
+            return rawLines.map { AlignedLine(it.trim(), emptyList()) }
+        }
+
+        // 2. Programación dinámica CTC Viterbi sobre secuencia intercalada con blank: L = 2*U + 1
+        val uCount = targetTokens.size
+        val lCount = 2 * uCount + 1
+        val states = IntArray(lCount) { idx ->
+            if (idx % 2 == 0) blankId else targetTokens[idx / 2]
+        }
+
+        val negInf = -1e30f
+        var prevDp = FloatArray(lCount) { negInf }
+        var currDp = FloatArray(lCount) { negInf }
+        val backptr = Array(tCount) { IntArray(lCount) }
+
+        // t = 0: solo se puede empezar en blank inicial (estado 0) o primer carácter (estado 1)
+        prevDp[0] = logProbs[0][states[0]]
+        if (lCount > 1) {
+            prevDp[1] = logProbs[0][states[1]]
+        }
+
+        // Transiciones t = 1..T-1
+        for (t in 1 until tCount) {
+            val frameLogP = logProbs[t]
+            val bpRow = backptr[t]
+            currDp.fill(negInf)
+
+            for (j in 0 until lCount) {
+                var bestVal = prevDp[j]
+                var bestPrev = j
+
+                if (j >= 1 && prevDp[j - 1] > bestVal) {
+                    bestVal = prevDp[j - 1]
+                    bestPrev = j - 1
+                }
+                // Salto de blank j-2 -> j permitido solo entre caracteres distintos (regla CTC estándar)
+                if (j >= 2 && states[j] != blankId && states[j] != states[j - 2]) {
+                    if (prevDp[j - 2] > bestVal) {
+                        bestVal = prevDp[j - 2]
+                        bestPrev = j - 2
+                    }
+                }
+
+                if (bestVal > negInf * 0.5f) {
+                    currDp[j] = bestVal + frameLogP[states[j]]
+                    bpRow[j] = bestPrev
+                } else {
+                    bpRow[j] = j
+                }
+            }
+            val tmp = prevDp
+            prevDp = currDp
+            currDp = tmp
+        }
+
+        // 3. Backtracking desde el mejor estado terminal (último carácter o blank final)
+        var bestEnd = lCount - 1
+        if (lCount >= 2 && prevDp[lCount - 2] > prevDp[lCount - 1]) {
+            bestEnd = lCount - 2
+        }
+        // Si los fotogramas fueron menos que los estados mínimos necesarios, buscar mejor estado alcanzable
+        if (prevDp[bestEnd] <= negInf * 0.5f) {
+            var fallbackBest = 0
+            var fallbackVal = negInf
+            for (j in 0 until lCount) {
+                if (prevDp[j] > fallbackVal) {
+                    fallbackVal = prevDp[j]
+                    fallbackBest = j
+                }
+            }
+            bestEnd = fallbackBest
+        }
+
+        val path = IntArray(tCount)
+        var curState = bestEnd
+        for (t in tCount - 1 downTo 0) {
+            path[t] = curState
+            curState = backptr[t][curState]
+        }
+
+        // 4. Extraer [firstFrame, lastFrame] exacto para cada token u en 0..U-1
+        val tokFirst = IntArray(uCount) { -1 }
+        val tokLast = IntArray(uCount) { -1 }
+        for (t in 0 until tCount) {
+            val st = path[t]
+            if (st % 2 == 1) {
+                val u = st / 2
+                if (tokFirst[u] == -1) tokFirst[u] = t
+                tokLast[u] = t
+            }
+        }
+
+        // 5. Reconstruir [startMs, endMs] para cada palabra agrupada por línea
+        val perLineWords = Array(rawLines.size) { ArrayList<TimedWord>() }
+        var lastEndMs = baseOffsetMs
+
+        for (spec in wordSpecs) {
+            var firstFrame = Int.MAX_VALUE
+            var lastFrame = -1
+            for (u in spec.tokenStartIdx until spec.tokenEndIdxExclusive) {
+                if (tokFirst[u] >= 0) {
+                    if (tokFirst[u] < firstFrame) firstFrame = tokFirst[u]
+                    if (tokLast[u] > lastFrame) lastFrame = tokLast[u]
+                }
+            }
+
+            val wordStartMs: Long
+            val wordEndMs: Long
+            if (firstFrame <= lastFrame && lastFrame >= 0) {
+                wordStartMs = (baseOffsetMs + (firstFrame * frameDurationMs).roundToLong())
+                    .coerceAtLeast(lastEndMs)
+                wordEndMs = (baseOffsetMs + ((lastFrame + 1) * frameDurationMs).roundToLong())
+                    .coerceAtLeast(wordStartMs + 40L)
+            } else {
+                // Palabra sin tokens reconocibles (ej. símbolo): mantener monotonicidad suave
+                wordStartMs = lastEndMs
+                wordEndMs = lastEndMs + 120L
+            }
+
+            perLineWords[spec.lineIndex].add(
+                TimedWord(
+                    text = spec.originalWord,
+                    startMs = wordStartMs,
+                    endMs = wordEndMs,
+                )
+            )
+            lastEndMs = wordEndMs
+        }
+
+        return rawLines.indices.map { i ->
+            AlignedLine(
+                originalText = nonEmptyLines[i],
+                words = perLineWords[i],
+            )
+        }
+    }
+
+    /** Convierte logits crudos `[T][V]` a log-probabilidades numéricamente estables (`logSoftmax`). */
+    fun logSoftmaxFrame(logits: FloatArray): FloatArray {
+        if (logits.isEmpty()) return FloatArray(0)
+        var maxV = Float.NEGATIVE_INFINITY
+        for (v in logits) {
+            if (v > maxV) maxV = v
+        }
+        var sumExp = 0.0
+        for (v in logits) {
+            sumExp += exp((v - maxV).toDouble())
+        }
+        val logDenom = maxV + ln(sumExp).toFloat()
+        return FloatArray(logits.size) { i -> logits[i] - logDenom }
+    }
+
+    /** Normaliza una palabra a sus IDs de token CTC soportando español (`á, é, í, ó, ú, ü, ñ`) e inglés. */
+    fun tokenizeWord(rawWord: String, normVocab: Map<String, Int>): List<Int> {
+        val lower = rawWord.lowercase()
+        val ids = ArrayList<Int>(lower.length)
+        for (ch in lower) {
+            if (ch == '\'' && normVocab.containsKey("'")) {
+                ids += normVocab["'"]!!
+                continue
+            }
+            if (!ch.isLetter()) continue
+            val direct = normVocab[ch.toString()]
+            if (direct != null) {
+                ids += direct
+                continue
+            }
+            val folded = foldSpanishChar(ch)
+            val fallback = normVocab[folded.toString()]
+            if (fallback != null) {
+                ids += fallback
+            }
+        }
+        return ids
+    }
+
+    private fun foldSpanishChar(ch: Char): Char = when (ch) {
+        'á', 'à', 'ä', 'â' -> 'a'
+        'é', 'è', 'ë', 'ê' -> 'e'
+        'í', 'ì', 'ï', 'î' -> 'i'
+        'ó', 'ò', 'ö', 'ô' -> 'o'
+        'ú', 'ù', 'ü', 'û' -> 'u'
+        'ñ' -> 'n'
+        'ç' -> 'c'
+        else -> ch
+    }
+}

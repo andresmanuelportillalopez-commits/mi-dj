@@ -127,14 +127,30 @@ import kotlinx.coroutines.launch
 fun LyricsScreen(
     vm: MainViewModel,
     onBack: () -> Unit,
+    onOpenSettings: () -> Unit = {},
 ) {
     val player = vm.player
     val playerState by player.state.collectAsState()
     val appearance by vm.appearance.collectAsState()
     val ui by vm.lyricsUi.collectAsState()
+    val aiModels by vm.aiModels.collectAsState()
+    val stemCache by vm.stemCache.collectAsState()
+    val separationState by vm.vocalSeparation.collectAsState()
+    val alignmentState by vm.forcedAlignment.collectAsState()
+    val stemVocalGain by vm.stemVocalGain.collectAsState()
+    val activeStemTrackId by vm.activeStemTrackId.collectAsState()
     val accentColor = LocalAccentColor.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+
+    val vocalModelReady = aiModels.any {
+        it.slot == com.midj.app.ai.OnnxModelSlot.VOCAL_SEPARATOR &&
+            it.status == com.midj.app.ai.ModelInstallStatus.READY
+    }
+    val ctcModelReady = aiModels.any {
+        it.slot == com.midj.app.ai.OnnxModelSlot.WORD_ALIGNER_CTC &&
+            it.status == com.midj.app.ai.ModelInstallStatus.READY
+    }
 
     // Modo inicial según Ajustes (Lectura o Estudio), conmutables al instante
     var isStudioMode by rememberSaveable(appearance.karaokeDefaultMode) {
@@ -306,6 +322,8 @@ fun LyricsScreen(
     ) readyResolution else null
 
     if (studioReady != null) {
+        val stemsReadyForTrack = currentTrackId in stemCache.readySongIds
+        val isStemModeActive = activeStemTrackId == currentTrackId && currentTrackId > 0L
         KaraokeStudioProView(
             trackId = currentTrackId,
             title = playerState.title,
@@ -324,6 +342,13 @@ fun LyricsScreen(
             musicVolume = playerState.musicVolume,
             micSensitivity = appearance.karaokeMicSensitivity,
             tuner = tunerState,
+            vocalModelReady = vocalModelReady,
+            ctcModelReady = ctcModelReady,
+            stemsReadyForTrack = stemsReadyForTrack,
+            isStemModeActive = isStemModeActive,
+            stemVocalGain = stemVocalGain,
+            separationState = separationState,
+            alignmentState = alignmentState,
             onBack = onBack,
             onSwitchToReading = { isStudioMode = false },
             onOpenSearch = vm::openLyricsSearchPicker,
@@ -345,6 +370,23 @@ fun LyricsScreen(
             onToggleMic = ::toggleStudioMic,
             onOpenSyncSheet = { showSyncSheet = true },
             onApplyAutoSync = ::applyAutoSync,
+            onKaraokeAiAction = {
+                if (!vocalModelReady && !stemsReadyForTrack) {
+                    onOpenSettings()
+                } else {
+                    vm.toggleOrPrepareKaraokeStems(currentTrackId)
+                }
+            },
+            onCancelSeparation = vm::cancelVocalSeparation,
+            onAlignWithAi = {
+                if (!ctcModelReady) {
+                    onOpenSettings()
+                } else {
+                    vm.alignLyricsWithAi(currentTrackId)
+                }
+            },
+            onCancelAlignment = vm::cancelForcedAlignment,
+            onStemVocalGainChange = vm::setStemVocalGain,
         )
     } else {
         // ==================== MODO LECTURA PULIDO / ESTADOS AUXILIARES ====================
@@ -1028,13 +1070,21 @@ private fun PolishedReadingSyncedView(
                                 }
                                 .padding(horizontal = 12.dp, vertical = if (isActive) 10.dp else 6.dp),
                         ) {
+                            val nextLineMs = lines.getOrNull(index + 1)?.timeMs
+                                ?: (line.timeMs + 4_000L)
+                            val lineEndMs = nextLineMs.coerceAtLeast(line.timeMs + 200L)
+                            val timedWords = remember(line, lineEndMs) {
+                                line.resolveTimedWords(lineEndMs)
+                            }
                             when {
                                 isActive && (isBlankLine || timeline.showLeadInDots) -> {
                                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                         if (!isBlankLine) {
-                                            KaraokeSweepText(
+                                            LivingKaraokeSweepText(
                                                 text = line.text,
-                                                sweepFraction = sweepFraction,
+                                                timedWords = timedWords,
+                                                effectivePositionMs = timeline.effectivePositionMs,
+                                                fallbackSweepFraction = sweepFraction,
                                                 accentColor = accentColor,
                                                 fontSize = 21.sp,
                                                 lineHeight = 29.sp,
@@ -1049,9 +1099,11 @@ private fun PolishedReadingSyncedView(
                                     }
                                 }
                                 isActive -> {
-                                    KaraokeSweepText(
+                                    LivingKaraokeSweepText(
                                         text = line.text,
-                                        sweepFraction = sweepFraction,
+                                        timedWords = timedWords,
+                                        effectivePositionMs = timeline.effectivePositionMs,
+                                        fallbackSweepFraction = sweepFraction,
                                         accentColor = accentColor,
                                         fontSize = 21.sp,
                                         lineHeight = 29.sp,

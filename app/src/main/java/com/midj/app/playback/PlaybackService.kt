@@ -15,6 +15,7 @@ import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.ShuffleOrder
 import androidx.media3.session.CommandButton
 import androidx.media3.session.DefaultMediaNotificationProvider
@@ -36,12 +37,12 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 
 /**
- * Servicio de reproducción de Pulsar (v1.3):
+ * Servicio de reproducción de Pulsar (v1.6):
  *  - Segundo plano, notificación Media3 con ícono monocromático `ic_pulsar_notification` y
  *    botones personalizados Aleatorio y Repetir (configurables desde Ajustes).
- *  - Cadena de audio: DspAudioProcessor (software 32-bit Float Biquad IIR, 15 bandas) → VisualizerAudioProcessor.
- *  - ShuffleAwarePlayer: reconstruye DefaultShuffleOrder colocando la canción actual al principio
- *    para recorrer el 100 % de las pistas sin truncarse, y mantiene «Siguiente» siempre disponible.
+ *  - Cadena de audio: KaraokeStemMixAudioProcessor (bypass 0% en pistas normales; mezcla 4ch->2ch en Modo Karaoke IA)
+ *    → PulsarAudioTapProcessor → DspAudioProcessor (15 bandas 32-bit Float) → VisualizerAudioProcessor.
+ *  - ShuffleAwarePlayer: recorre el 100 % de la cola sin truncarse y mantiene «Siguiente» disponible.
  */
 @OptIn(UnstableApi::class)
 class PlaybackService : MediaSessionService() {
@@ -51,11 +52,16 @@ class PlaybackService : MediaSessionService() {
     private var showExtraNotifControls: Boolean = true
 
     companion object {
-        private const val ACTION_TOGGLE_SHUFFLE = "com.midj.app.ACTION_TOGGLE_SHUFFLE"
-        private const val ACTION_CYCLE_REPEAT = "com.midj.app.ACTION_CYCLE_REPEAT"
+        const val ACTION_TOGGLE_SHUFFLE = "com.midj.app.ACTION_TOGGLE_SHUFFLE"
+        const val ACTION_CYCLE_REPEAT = "com.midj.app.ACTION_CYCLE_REPEAT"
+        const val ACTION_SET_KARAOKE_STEM_MODE = "com.midj.app.ACTION_SET_KARAOKE_STEM_MODE"
+        const val EXTRA_TRACK_ID = "track_id"
+        const val EXTRA_STEM_ENABLED = "stem_enabled"
+        const val EXTRA_ORIGINAL_URI = "original_uri"
 
         private val CMD_TOGGLE_SHUFFLE = SessionCommand(ACTION_TOGGLE_SHUFFLE, Bundle.EMPTY)
         private val CMD_CYCLE_REPEAT = SessionCommand(ACTION_CYCLE_REPEAT, Bundle.EMPTY)
+        private val CMD_SET_KARAOKE_STEM_MODE = SessionCommand(ACTION_SET_KARAOKE_STEM_MODE, Bundle.EMPTY)
     }
 
     override fun onCreate() {
@@ -76,12 +82,15 @@ class PlaybackService : MediaSessionService() {
             ): AudioSink = DefaultAudioSink.Builder(context)
                 .setEnableFloatOutput(enableFloatOutput)
                 .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
-                // Tap DSP no bloqueante (0% CPU si Karaoke está cerrado) → DSP 32-bit Float → Visualizador
-                .setAudioProcessors(arrayOf(app.audioTap, app.dspProcessor, app.visualizer))
+                // Mezclador dual de stems (bypass 0% en pistas normales) → Tap DSP → EQ 15 bandas → Visualizador
+                .setAudioProcessors(arrayOf(app.stemMixer, app.audioTap, app.dspProcessor, app.visualizer))
                 .build()
         }
 
+        val mediaSourceFactory = DefaultMediaSourceFactory(DualStemDataSourceFactory(this))
+
         val exoPlayer = ExoPlayer.Builder(this, renderersFactory)
+            .setMediaSourceFactory(mediaSourceFactory)
             .setAudioAttributes(
                 AudioAttributes.Builder()
                     .setUsage(C.USAGE_MEDIA)
@@ -108,7 +117,22 @@ class PlaybackService : MediaSessionService() {
             )
         }
 
+        fun syncStemFlagForItem(item: MediaItem?) {
+            val uri = item?.localConfiguration?.uri ?: item?.requestMetadata?.mediaUri
+            val stemSongId = DualStemWavDataSource.parseSongId(uri)
+            if (stemSongId != null) {
+                app.stemMixer.setDualStemStreamActive(true, stemSongId)
+            } else {
+                app.stemMixer.setDualStemStreamActive(false, -1L)
+            }
+        }
+
         exoPlayer.addListener(object : Player.Listener {
+            override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                // Al pasar a una canción sin procesar vuelve automáticamente al archivo original sin cortes
+                syncStemFlagForItem(mediaItem)
+            }
+
             override fun onPlaybackStateChanged(playbackState: Int) {
                 // Al terminar el último tema de un ciclo aleatorio, regeneramos nuevo ciclo sin repetir inmediatamente.
                 if (playbackState == Player.STATE_ENDED &&
@@ -153,6 +177,7 @@ class PlaybackService : MediaSessionService() {
                         .buildUpon()
                         .add(CMD_TOGGLE_SHUFFLE)
                         .add(CMD_CYCLE_REPEAT)
+                        .add(CMD_SET_KARAOKE_STEM_MODE)
                         .build()
                     return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
                         .setAvailableSessionCommands(sessionCommands)
@@ -178,6 +203,50 @@ class PlaybackService : MediaSessionService() {
                                 else -> Player.REPEAT_MODE_OFF
                             }
                             refreshNotificationButtons()
+                            return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+                        }
+                        ACTION_SET_KARAOKE_STEM_MODE -> {
+                            val trackId = args.getLong(EXTRA_TRACK_ID, -1L)
+                            val enableStem = args.getBoolean(EXTRA_STEM_ENABLED, false)
+                            val idx = exoPlayer.currentMediaItemIndex
+                            if (idx in 0 until exoPlayer.mediaItemCount) {
+                                val current = exoPlayer.getMediaItemAt(idx)
+                                if (current.mediaId == trackId.toString()) {
+                                    val existingOrig = current.requestMetadata.extras?.getString(EXTRA_ORIGINAL_URI)
+                                        ?: current.localConfiguration?.uri?.toString()
+                                            ?.takeUnless { it.startsWith("${DualStemWavDataSource.SCHEME}://") }
+                                    val targetUri = if (enableStem && app.aiModels.hasReadyStems(trackId)) {
+                                        app.aiModels.touchStems(trackId)
+                                        DualStemWavDataSource.buildUri(trackId)
+                                    } else {
+                                        existingOrig?.let { android.net.Uri.parse(it) }
+                                    }
+                                    if (targetUri != null && targetUri != current.localConfiguration?.uri) {
+                                        val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
+                                        val wasPlaying = exoPlayer.playWhenReady
+                                        val newExtras = Bundle(current.requestMetadata.extras ?: Bundle.EMPTY).apply {
+                                            if (existingOrig != null) putString(EXTRA_ORIGINAL_URI, existingOrig)
+                                        }
+                                        val updated = current.buildUpon()
+                                            .setUri(targetUri)
+                                            .setRequestMetadata(
+                                                MediaItem.RequestMetadata.Builder()
+                                                    .setMediaUri(targetUri)
+                                                    .setExtras(newExtras)
+                                                    .build()
+                                            )
+                                            .build()
+                                        app.stemMixer.setDualStemStreamActive(
+                                            active = (targetUri.scheme == DualStemWavDataSource.SCHEME),
+                                            trackId = trackId,
+                                        )
+                                        exoPlayer.replaceMediaItem(idx, updated)
+                                        exoPlayer.seekTo(idx, pos)
+                                        exoPlayer.prepare()
+                                        if (wasPlaying) exoPlayer.play()
+                                    }
+                                }
+                            }
                             return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
                         }
                     }

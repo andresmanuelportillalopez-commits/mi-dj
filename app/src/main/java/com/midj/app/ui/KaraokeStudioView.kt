@@ -4,6 +4,7 @@ import android.graphics.Paint
 import android.net.Uri
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
@@ -19,6 +20,8 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -26,6 +29,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -37,12 +41,15 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.FormatListBulleted
+import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Repeat
 import androidx.compose.material.icons.filled.RepeatOne
 import androidx.compose.material.icons.filled.Search
@@ -51,6 +58,7 @@ import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -92,6 +100,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.media3.common.Player
 import com.midj.app.R
+import com.midj.app.ai.ForcedAlignmentState
+import com.midj.app.ai.VocalSeparationState
 import com.midj.app.lyrics.VocalTunerState
 import com.midj.app.ui.theme.LocalAccentColor
 import com.midj.core.audio.HarmonicMatchState
@@ -100,6 +110,7 @@ import com.midj.core.lyrics.KaraokeTimelineState
 import com.midj.core.lyrics.LrcLine
 import com.midj.core.lyrics.LrcParser
 import com.midj.core.lyrics.ParsedLyrics
+import com.midj.core.lyrics.TimedWord
 import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.roundToInt
@@ -198,6 +209,135 @@ fun KaraokeSweepText(
 }
 
 /**
+ * Tinción karaoke «con vida» palabra por palabra (Pulsar v1.6, estilo Apple Music Sing):
+ *  - Cuando la línea tiene [timedWords] (`<mm:ss.xx>` de CTC Forced Aligner o Enhanced LRC):
+ *      • Cada palabra se tiñe exactamente entre `startMs` y `endMs`, congelándose limpiamente
+ *        en pausas intermedias y deslizándose despacio en notas largas sostenidas.
+ *      • La palabra cantada actualmente recibe micro-elevación fluida (`0.dp` -> `-1.5.dp`) y
+ *        un halo de brillo (`Shadow` en `accentColor`) ligeramente más intenso que las palabras
+ *        ya cantadas, regresando suavemente a `0.dp` al terminar.
+ *  - Cuando no hay marcas por palabra, mantiene intacto el barrido secuencial renglón por renglón
+ *    de [KaraokeSweepText].
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun LivingKaraokeSweepText(
+    text: String,
+    timedWords: List<TimedWord>,
+    effectivePositionMs: Long,
+    fallbackSweepFraction: Float,
+    accentColor: Color,
+    fontSize: TextUnit,
+    lineHeight: TextUnit,
+    textAlign: TextAlign = TextAlign.Center,
+    modifier: Modifier = Modifier,
+) {
+    if (timedWords.isEmpty()) {
+        KaraokeSweepText(
+            text = text,
+            sweepFraction = fallbackSweepFraction,
+            accentColor = accentColor,
+            fontSize = fontSize,
+            lineHeight = lineHeight,
+            textAlign = textAlign,
+            modifier = modifier,
+        )
+        return
+    }
+
+    val horizontalArrangement = if (textAlign == TextAlign.Center) {
+        Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally)
+    } else {
+        Arrangement.spacedBy(6.dp, Alignment.Start)
+    }
+
+    FlowRow(
+        modifier = modifier,
+        horizontalArrangement = horizontalArrangement,
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        timedWords.forEachIndexed { idx, word ->
+            val wordFill = KaraokeTimeline.computeWordFill(word, effectivePositionMs)
+            val isActiveWord = effectivePositionMs >= word.startMs && effectivePositionMs < word.endMs
+            LivingKaraokeWord(
+                word = word.text,
+                fillFraction = wordFill,
+                isActiveWord = isActiveWord,
+                accentColor = accentColor,
+                fontSize = fontSize,
+                lineHeight = lineHeight,
+            )
+        }
+    }
+}
+
+@Composable
+private fun LivingKaraokeWord(
+    word: String,
+    fillFraction: Float,
+    isActiveWord: Boolean,
+    accentColor: Color,
+    fontSize: TextUnit,
+    lineHeight: TextUnit,
+) {
+    val liftY by animateDpAsState(
+        targetValue = if (isActiveWord) (-1.5).dp else 0.dp,
+        animationSpec = tween(durationMillis = 140),
+        label = "word_lift",
+    )
+    val glowAlpha by animateFloatAsState(
+        targetValue = when {
+            isActiveWord -> 0.85f
+            fillFraction >= 0.99f -> 0.42f
+            else -> 0.18f
+        },
+        animationSpec = tween(durationMillis = 140),
+        label = "word_glow_alpha",
+    )
+    val glowBlur by animateFloatAsState(
+        targetValue = if (isActiveWord) 20f else 11f,
+        animationSpec = tween(durationMillis = 140),
+        label = "word_glow_blur",
+    )
+
+    val wordStyle = TextStyle(
+        fontSize = fontSize,
+        lineHeight = lineHeight,
+        fontWeight = FontWeight.Bold,
+        shadow = Shadow(
+            color = accentColor.copy(alpha = glowAlpha),
+            offset = Offset.Zero,
+            blurRadius = glowBlur,
+        ),
+    )
+
+    Box(modifier = Modifier.offset(y = liftY)) {
+        // Capa base blanca
+        Text(
+            text = word,
+            style = wordStyle,
+            color = Color.White,
+            maxLines = 1,
+        )
+        // Capa iluminada en accentColor recortada exactamente al progreso de la palabra
+        if (fillFraction > 0.002f) {
+            Text(
+                text = word,
+                style = wordStyle,
+                color = accentColor,
+                maxLines = 1,
+                modifier = Modifier.drawWithContent {
+                    val clipRight = if (fillFraction >= 0.995f) size.width else size.width * fillFraction
+                    clipRect(left = 0f, top = 0f, right = clipRight, bottom = size.height) {
+                        this@drawWithContent.drawContent()
+                    }
+                },
+            )
+        }
+    }
+}
+
+/**
  * Indicador de entrada (`• • •`) con 3 puntos de `8.dp` que se iluminan y escalan progresivamente
  * en `accentColor` antes del primer verso o en pausas instrumentales `> 4000 ms`.
  */
@@ -266,6 +406,13 @@ fun KaraokeStudioProView(
     musicVolume: Float,
     micSensitivity: Int,
     tuner: VocalTunerState,
+    vocalModelReady: Boolean,
+    ctcModelReady: Boolean,
+    stemsReadyForTrack: Boolean,
+    isStemModeActive: Boolean,
+    stemVocalGain: Float,
+    separationState: VocalSeparationState,
+    alignmentState: ForcedAlignmentState,
     onBack: () -> Unit,
     onSwitchToReading: () -> Unit,
     onOpenSearch: () -> Unit,
@@ -281,6 +428,11 @@ fun KaraokeStudioProView(
     onToggleMic: () -> Unit,
     onOpenSyncSheet: () -> Unit,
     onApplyAutoSync: (Long) -> Unit,
+    onKaraokeAiAction: () -> Unit,
+    onCancelSeparation: () -> Unit,
+    onAlignWithAi: () -> Unit,
+    onCancelAlignment: () -> Unit,
+    onStemVocalGainChange: (Float) -> Unit,
 ) {
     val accent = LocalAccentColor.current
     val waveformBars = remember(trackId, durationMs) {
@@ -498,9 +650,16 @@ fun KaraokeStudioProView(
                             }
                         }
                     } else {
-                        KaraokeSweepText(
+                        val lineEndMs = (nextLine?.timeMs ?: maxOf(durationMs, currLine.timeMs + 4_000L))
+                            .coerceAtLeast(currLine.timeMs + 200L)
+                        val timedWords = remember(currLine, lineEndMs) {
+                            currLine.resolveTimedWords(lineEndMs)
+                        }
+                        LivingKaraokeSweepText(
                             text = currLine.text,
-                            sweepFraction = sweepFraction,
+                            timedWords = timedWords,
+                            effectivePositionMs = timeline.effectivePositionMs,
+                            fallbackSweepFraction = sweepFraction,
                             accentColor = accent,
                             fontSize = 23.sp,
                             lineHeight = 30.sp,
@@ -725,12 +884,191 @@ fun KaraokeStudioProView(
         )
 
         // ====================================================================
-        // BLOQUE 7: Mezclador Rápido (~64.dp, 2 filas compactas)
+        // BLOQUE 7: Mezclador Rápido + Modo Karaoke (IA) y deslizador VOZ ORIGINAL
         // ====================================================================
         Column(
             modifier = Modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
+            val separatingThisTrack = separationState.running && separationState.songId == trackId
+            val separatingOther = separationState.running && separationState.songId != trackId
+            val aligningThisTrack = alignmentState.running && alignmentState.songId == trackId
+            val aligningOther = alignmentState.running && alignmentState.songId != trackId
+
+            // Fila compacta de Modo Karaoke (IA) / Preparar pista / Sincronizar con IA / Progreso
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (separatingThisTrack || aligningThisTrack) {
+                    val activeProgress = if (separatingThisTrack) separationState.progress else alignmentState.progress
+                    val activeLabel = if (separatingThisTrack) {
+                        separationState.stageLabel.ifBlank {
+                            "Preparando pista ${(activeProgress * 100f).roundToInt()} %"
+                        }
+                    } else {
+                        alignmentState.stageLabel.ifBlank {
+                            "Sincronizando palabra por palabra ${(activeProgress * 100f).roundToInt()} %"
+                        }
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = StudioCardBg,
+                        border = BorderStroke(1.dp, accent.copy(alpha = 0.55f)),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 8.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(Icons.Filled.AutoAwesome, null, tint = accent, modifier = Modifier.size(14.dp))
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                Text(
+                                    text = activeLabel,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color.White,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                LinearProgressIndicator(
+                                    progress = { activeProgress.coerceIn(0f, 1f) },
+                                    color = accent,
+                                    trackColor = Color(0xFF1F2429),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(4.dp)
+                                        .clip(RoundedCornerShape(2.dp)),
+                                )
+                            }
+                            Icon(
+                                Icons.Filled.Close,
+                                contentDescription = "Cancelar proceso IA",
+                                tint = StudioMuted,
+                                modifier = Modifier
+                                    .size(18.dp)
+                                    .clip(CircleShape)
+                                    .clickable {
+                                        if (separatingThisTrack) onCancelSeparation() else onCancelAlignment()
+                                    },
+                            )
+                        }
+                    }
+                } else {
+                    val pillText = when {
+                        isStemModeActive -> "Karaoke IA · Activo"
+                        stemsReadyForTrack -> "Karaoke IA · Listo"
+                        !vocalModelReady -> "Modo Karaoke (IA)"
+                        separatingOther -> "Separando otra…"
+                        else -> "Preparar pista (IA)"
+                    }
+                    Surface(
+                        onClick = { if (!separatingOther) onKaraokeAiAction() },
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (isStemModeActive) accent.copy(alpha = 0.18f) else StudioCardBg,
+                        border = BorderStroke(
+                            1.dp,
+                            if (isStemModeActive) accent else if (stemsReadyForTrack) accent.copy(alpha = 0.55f) else StudioCardBorder,
+                        ),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 9.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Icon(
+                                    Icons.Filled.AutoAwesome,
+                                    contentDescription = null,
+                                    tint = if (isStemModeActive || stemsReadyForTrack) accent else StudioMuted,
+                                    modifier = Modifier.size(13.dp),
+                                )
+                                Text(
+                                    text = pillText,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (isStemModeActive) accent else Color.White,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Text(
+                                text = when {
+                                    isStemModeActive -> "Original"
+                                    stemsReadyForTrack -> "Activar"
+                                    !vocalModelReady -> "Ajustes"
+                                    else -> "Offline"
+                                },
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (isStemModeActive || !vocalModelReady || stemsReadyForTrack) accent else StudioMuted,
+                            )
+                        }
+                    }
+
+                    // Botón «Sincronizar con IA» (CTC palabra por palabra sobre vocals.wav)
+                    if (stemsReadyForTrack) {
+                        Surface(
+                            onClick = { if (!aligningOther) onAlignWithAi() },
+                            shape = RoundedCornerShape(10.dp),
+                            color = StudioCardBg,
+                            border = BorderStroke(
+                                1.dp,
+                                if (ctcModelReady) accent.copy(alpha = 0.55f) else StudioCardBorder,
+                            ),
+                        ) {
+                            Text(
+                                text = if (ctcModelReady) "Sincronizar con IA" else "CTC · Ajustes",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (ctcModelReady) accent else StudioMuted,
+                                maxLines = 1,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp),
+                            )
+                        }
+                    }
+                }
+            }
+
+            val aiError = when {
+                separationState.errorMessage != null && separationState.songId == trackId && !separationState.running ->
+                    separationState.errorMessage
+                alignmentState.errorMessage != null && alignmentState.songId == trackId && !alignmentState.running ->
+                    alignmentState.errorMessage
+                else -> null
+            }
+            if (aiError != null) {
+                Text(
+                    text = aiError,
+                    fontSize = 10.sp,
+                    color = StudioBreakColor,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            // Deslizador real VOZ ORIGINAL (0%–100%) cuando los stems de la pista actual están activos
+            if (isStemModeActive) {
+                CompactMixerRow(
+                    icon = Icons.Filled.RecordVoiceOver,
+                    label = "VOZ ORIGINAL",
+                    value = stemVocalGain,
+                    accentColor = accent,
+                    onValueChange = onStemVocalGainChange,
+                )
+            }
+
             CompactMixerRow(
                 icon = Icons.Filled.MusicNote,
                 label = "MÚSICA",

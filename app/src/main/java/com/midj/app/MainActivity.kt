@@ -181,6 +181,18 @@ private fun MiDjContent(vm: MainViewModel) {
         ActivityResultContracts.OpenDocument()
     ) { uri -> if (uri != null) vm.loadBulkImportTxtFrom(uri) }
 
+    val importVocalOnnx = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) vm.importLocalAiModel(com.midj.app.ai.OnnxModelSlot.VOCAL_SEPARATOR, uri)
+    }
+
+    val importCtcOnnx = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) vm.importLocalAiModel(com.midj.app.ai.OnnxModelSlot.WORD_ALIGNER_CTC, uri)
+    }
+
     val voiceLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { res ->
@@ -361,6 +373,8 @@ private fun MiDjContent(vm: MainViewModel) {
                     onPickFolder = { pickFolder.launch(null) },
                     onExportCorrections = { exportCorrections.launch("pulsar-correcciones.json") },
                     onImportCorrections = { importCorrections.launch(arrayOf("application/json", "*/*")) },
+                    onImportVocalOnnx = { importVocalOnnx.launch(arrayOf("*/*")) },
+                    onImportCtcOnnx = { importCtcOnnx.launch(arrayOf("*/*")) },
                     onOpenBulkExport = { nav.navigate("bulk_export") },
                     onOpenBulkImport = { nav.navigate("bulk_import") },
                     onOpenEq = { nav.navigate("eq") },
@@ -392,7 +406,11 @@ private fun MiDjContent(vm: MainViewModel) {
                 )
             }
             composable("lyrics") {
-                LyricsScreen(vm = vm, onBack = { nav.popBackStack() })
+                LyricsScreen(
+                    vm = vm,
+                    onBack = { nav.popBackStack() },
+                    onOpenSettings = { goTop("settings") },
+                )
             }
             composable("queue") {
                 QueueScreen(player = vm.player, onBack = { nav.popBackStack() })

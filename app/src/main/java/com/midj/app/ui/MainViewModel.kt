@@ -91,6 +91,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val audioTap = midj.audioTap
     val visualizerBars: StateFlow<FloatArray> = midj.visualizer.bars
     val runLogLines: StateFlow<List<String>> = midj.runLog.lines
+    val aiModels = midj.aiModels.models
+    val stemCache = midj.aiModels.stemCache
+    val vocalSeparation = midj.vocalSeparator.state
+    val forcedAlignment = midj.forcedAligner.state
+    val stemVocalGain: StateFlow<Float> = midj.stemMixer.vocalGain
+    val activeStemTrackId: StateFlow<Long> = midj.stemMixer.activeStemTrackId
 
     val folderUri: StateFlow<String?> = midj.settings.folderUri
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
@@ -632,6 +638,143 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun setKaraokeBluetoothLatencyMs(ms: Int) {
         viewModelScope.launch { midj.settings.setKaraokeBluetoothLatencyMs(ms) }
+    }
+
+    // ---------- v1.6 Parte 1: Modelos ONNX offline y Separación Vocal ----------
+    fun isVocalSeparatorModelReady(): Boolean =
+        midj.aiModels.isModelReady(com.midj.app.ai.OnnxModelSlot.VOCAL_SEPARATOR)
+
+    fun downloadAiModel(slot: com.midj.app.ai.OnnxModelSlot) {
+        if (!isOnline()) {
+            _events.tryEmit(UndoMessage("Sin conexión a internet para descargar el modelo ONNX."))
+            return
+        }
+        midj.aiModels.downloadModel(slot)
+    }
+
+    fun cancelAiModelDownload(slot: com.midj.app.ai.OnnxModelSlot) {
+        midj.aiModels.cancelDownload(slot)
+    }
+
+    fun deleteAiModel(slot: com.midj.app.ai.OnnxModelSlot) {
+        midj.aiModels.deleteModel(slot)
+        _events.tryEmit(UndoMessage("Modelo ${slot.titleEs} eliminado."))
+    }
+
+    fun importLocalAiModel(slot: com.midj.app.ai.OnnxModelSlot, uri: Uri) {
+        midj.aiModels.importLocalModel(slot, uri)
+    }
+
+    fun clearAllSeparatedStems() {
+        val currentStem = midj.stemMixer.activeStemTrackId.value
+        if (currentStem > 0L) {
+            player.setKaraokeStemMode(currentStem, enabled = false)
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            midj.aiModels.clearAllStems()
+            _events.tryEmit(UndoMessage("Caché de pistas separadas limpiada."))
+        }
+    }
+
+    fun setStemVocalGain(gain: Float) {
+        midj.stemMixer.setVocalGain(gain)
+    }
+
+    fun cancelVocalSeparation() {
+        midj.vocalSeparator.cancel()
+    }
+
+    fun cancelForcedAlignment() {
+        midj.forcedAligner.cancel()
+    }
+
+    /** Ejecuta Alineación Forzada CTC palabra por palabra sobre vocals.wav y actualiza la UI al instante. */
+    fun alignLyricsWithAi(trackId: Long) {
+        if (trackId <= 0L) return
+        if (!midj.aiModels.isModelReady(com.midj.app.ai.OnnxModelSlot.WORD_ALIGNER_CTC)) {
+            _events.tryEmit(UndoMessage("Descarga el Alineador CTC (ONNX) en Ajustes → Karaoke y Letras."))
+            return
+        }
+        if (!midj.aiModels.hasReadyStems(trackId)) {
+            _events.tryEmit(UndoMessage("Primero prepara la pista (Separador Vocal) para obtener vocals.wav."))
+            return
+        }
+        midj.forcedAligner.alignSong(
+            songId = trackId,
+            onAligned = { enhancedLrc ->
+                viewModelScope.launch {
+                    val parsed = com.midj.core.lyrics.LrcParser.parse(enhancedLrc)
+                    if (lyricsUi.value.trackId == trackId) {
+                        lyricsUi.value = lyricsUi.value.copy(
+                            loading = false,
+                            showSearchPicker = false,
+                            resolution = com.midj.app.lyrics.LyricsResolution.Ready(
+                                parsed = parsed,
+                                rawSynced = enhancedLrc,
+                                rawPlain = parsed.plainText,
+                                source = com.midj.core.lyrics.LyricsSource.AI_CTC_ALIGNED,
+                                offsetMs = 0L,
+                                isManualSelection = true,
+                            ),
+                        )
+                    }
+                    _events.tryEmit(UndoMessage("Letra sincronizada palabra por palabra con IA offline."))
+                }
+            },
+        )
+    }
+
+    /**
+     * Activa o desactiva Modo Karaoke IA (pistas separadas) para [trackId]:
+     *  - Si ya está activo en stems, vuelve al archivo original.
+     *  - Si los stems están listos en caché, cambia al flujo dual sincronizado al instante.
+     *  - Si no existen stems aún y el modelo está descargado, inicia la separación en segundo plano,
+     *    activa el flujo dual al terminar y, si el Alineador CTC está descargado, alinea palabra
+     *    por palabra automáticamente.
+     */
+    fun toggleOrPrepareKaraokeStems(trackId: Long) {
+        if (trackId <= 0L) return
+        if (midj.stemMixer.activeStemTrackId.value == trackId) {
+            player.setKaraokeStemMode(trackId, enabled = false)
+            return
+        }
+        if (midj.aiModels.hasReadyStems(trackId)) {
+            midj.stemMixer.setVocalGain(0f)
+            player.setKaraokeStemMode(trackId, enabled = true)
+            return
+        }
+        if (!midj.aiModels.isModelReady(com.midj.app.ai.OnnxModelSlot.VOCAL_SEPARATOR)) {
+            _events.tryEmit(UndoMessage("Descarga el Separador Vocal (ONNX) en Ajustes → Karaoke y Letras."))
+            return
+        }
+        viewModelScope.launch {
+            val track = withContext(Dispatchers.IO) { dao.track(trackId) } ?: return@launch
+            midj.vocalSeparator.separateSong(
+                songId = track.id,
+                songTitle = track.title,
+                sourceUri = Uri.parse(track.uri),
+                onFinished = {
+                    viewModelScope.launch {
+                        // Si sigue sonando esta misma canción al terminar, activa Modo Karaoke IA al instante
+                        val playingId = player.state.value.queue
+                            .getOrNull(player.state.value.currentIndex)?.mediaId?.toLongOrNull()
+                        if (playingId == track.id) {
+                            midj.stemMixer.setVocalGain(0f)
+                            player.setKaraokeStemMode(track.id, enabled = true)
+                        }
+                        _events.tryEmit(UndoMessage("Pista Karaoke lista para «${track.title}»."))
+
+                        // Flujo automático integrado: si el alineador CTC está listo y hay letra, alinear al instante
+                        if (midj.aiModels.isModelReady(com.midj.app.ai.OnnxModelSlot.WORD_ALIGNER_CTC)) {
+                            val hasLyrics = withContext(Dispatchers.IO) { midj.db.lyrics().get(track.id) != null }
+                            if (hasLyrics) {
+                                alignLyricsWithAi(track.id)
+                            }
+                        }
+                    }
+                },
+            )
+        }
     }
 
     fun clearAllLyricsCache() {
