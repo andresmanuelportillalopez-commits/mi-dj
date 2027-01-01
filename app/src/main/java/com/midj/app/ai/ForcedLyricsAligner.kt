@@ -41,11 +41,12 @@ data class ForcedAlignmentState(
 )
 
 /**
- * Motor de Alineación Forzada palabra por palabra (CTC Forced Aligner sobre `vocals.wav`) — Pulsar v1.6:
- *  - Lee `cacheDir/karaoke_stems/<songId>/vocals.wav` en modo solo lectura, mezcla a mono y remuestrea
- *    a `16,000 Hz` con normalización media-0/varianza-1 (formato estándar Wav2Vec2 / MMS-300M).
- *  - Ejecuta `OrtSession` en `Dispatchers.Default` por bloques de 24 s (RAM controlada), calcula
- *    `logProbs[T][V]` y ejecuta [CtcViterbiAligner] para recuperar `[startMs, endMs]` exactos por palabra.
+ * Motor de Alineación Forzada palabra por palabra (CTC Forced Aligner sobre `vocals.wav`) — Pulsar v1.6.1:
+ *  - Lee `cacheDir/karaoke_stems/<songId>/vocals.wav` **por fragmentos en streaming** con
+ *    `RandomAccessFile` (ventana de lectura de 64 KB + 1 búfer reutilizable de 24 s = 1.5 MB),
+ *    sin cargar jamás todo `vocals.wav` en RAM.
+ *  - Carga el modelo ONNX siempre por ruta (`modelFile.absolutePath`, memoria nativa C++) y cierra
+ *    `OrtSession` antes de ejecutar Viterbi DP.
  *  - Serializa a **Enhanced LRC** (`[mm:ss.xx] <mm:ss.xx>palabra<mm:ss.xx>`) y lo guarda en Room
  *    con `isManualSelection = true` y `offsetMs = 0L` para sincronía permanente sin *Tap-to-Sync*.
  */
@@ -102,7 +103,7 @@ class ForcedLyricsAligner(
                 running = true,
                 songId = songId,
                 progress = 0.03f,
-                stageLabel = "Leyendo letra y vocals.wav…",
+                stageLabel = "Leyendo letra y encabezado de vocals.wav…",
             )
             try {
                 // 1. Obtener texto de la letra actual desde Room
@@ -130,63 +131,75 @@ class ForcedLyricsAligner(
                 val (vocab, blankId) = parseVocab(vocabJsonText)
                 ensureActive()
 
-                // 3. Leer vocals.wav y remuestrear a 16,000 Hz mono (0.03 -> 0.15)
-                val mono16k = readWavToMono16k(stems.vocalsWav)
-                if (mono16k.size < CTC_SAMPLE_RATE / 4) {
+                // 3. Inspeccionar encabezado de vocals.wav (0 MB en RAM) y preparar lectura por fragmentos
+                val wavMeta = parseWavHeader(stems.vocalsWav)
+                val total16kSamples = ((wavMeta.totalFrames.toLong() * CTC_SAMPLE_RATE) / wavMeta.sampleRate)
+                    .toInt()
+                    .coerceAtLeast(0)
+                if (total16kSamples < CTC_SAMPLE_RATE / 4) {
                     error("El archivo vocals.wav es demasiado corto.")
                 }
-                val audioDurationMs = (mono16k.size.toDouble() / CTC_SAMPLE_RATE.toDouble()) * 1000.0
+                val audioDurationMs = (wavMeta.totalFrames.toDouble() / wavMeta.sampleRate.toDouble()) * 1000.0
                 _state.value = _state.value.copy(
-                    progress = 0.15f,
+                    progress = 0.10f,
                     stageLabel = "Cargando alineador CTC offline…",
                 )
                 ensureActive()
 
-                // 4. Ejecutar inferencia CTC ONNX por bloques de 24 s (0.15 -> 0.85)
+                // 4. Inferencia CTC ONNX leyendo vocals.wav por fragmentos de 24 s (reutilizando 1 búfer de 1.5 MB)
                 val env = OrtEnvironment.getEnvironment()
                 val cores = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
                 val allLogProbs = ArrayList<FloatArray>()
 
-                OrtSession.SessionOptions().use { opts ->
-                    opts.setIntraOpNumThreads(cores)
-                    opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-                    env.createSession(modelManager.modelFile(slot).absolutePath, opts).use { session ->
-                        val inputName = session.inputNames.first()
-                        val totalSamples = mono16k.size
-                        val totalChunks = ((totalSamples + CHUNK_SAMPLES - 1) / CHUNK_SAMPLES).coerceAtLeast(1)
+                RandomAccessFile(stems.vocalsWav, "r").use { raf ->
+                    val wavReader = StreamingWavMono16kReader(raf, wavMeta)
+                    val chunkBuf = FloatArray(CHUNK_SAMPLES)
+                    val totalChunks = ((total16kSamples + CHUNK_SAMPLES - 1) / CHUNK_SAMPLES).coerceAtLeast(1)
 
-                        for (chunkIdx in 0 until totalChunks) {
-                            coroutineContext.ensureActive()
-                            val start = chunkIdx * CHUNK_SAMPLES
-                            val len = minOf(CHUNK_SAMPLES, totalSamples - start)
-                            val chunk = FloatArray(len)
-                            System.arraycopy(mono16k, start, chunk, 0, len)
-                            normalizeZeroMeanUnitVar(chunk)
+                    OrtSession.SessionOptions().use { opts ->
+                        opts.setIntraOpNumThreads(cores)
+                        opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                        env.createSession(modelManager.modelFile(slot).absolutePath, opts).use { session ->
+                            val inputName = session.inputNames.first()
+                            var logitRow = FloatArray(0)
 
-                            val shape = longArrayOf(1L, len.toLong())
-                            OnnxTensor.createTensor(env, FloatBuffer.wrap(chunk), shape).use { tensor ->
-                                session.run(mapOf(inputName to tensor)).use { results ->
-                                    val outTensor = results[0] as OnnxTensor
-                                    val outShape = outTensor.info.shape
-                                    val framesT = outShape.getOrNull(1)?.toInt() ?: 0
-                                    val vocabV = outShape.getOrNull(2)?.toInt() ?: 0
-                                    if (framesT > 0 && vocabV > 0) {
-                                        val fb = outTensor.floatBuffer
-                                        val row = FloatArray(vocabV)
-                                        for (t in 0 until framesT) {
-                                            fb.get(row)
-                                            allLogProbs.add(CtcViterbiAligner.logSoftmaxFrame(row))
+                            for (chunkIdx in 0 until totalChunks) {
+                                coroutineContext.ensureActive()
+                                val outStart = chunkIdx * CHUNK_SAMPLES
+                                val len = minOf(CHUNK_SAMPLES, total16kSamples - outStart)
+                                wavReader.readChunk16k(outStart, len, chunkBuf)
+                                normalizeZeroMeanUnitVar(chunkBuf, len)
+
+                                val inputBuffer = if (len == chunkBuf.size) {
+                                    FloatBuffer.wrap(chunkBuf)
+                                } else {
+                                    FloatBuffer.wrap(chunkBuf.copyOf(len))
+                                }
+                                val shape = longArrayOf(1L, len.toLong())
+                                OnnxTensor.createTensor(env, inputBuffer, shape).use { tensor ->
+                                    session.run(mapOf(inputName to tensor)).use { results ->
+                                        val outTensor = results[0] as OnnxTensor
+                                        val outShape = outTensor.info.shape
+                                        val framesT = outShape.getOrNull(1)?.toInt() ?: 0
+                                        val vocabV = outShape.getOrNull(2)?.toInt() ?: 0
+                                        if (framesT > 0 && vocabV > 0) {
+                                            if (logitRow.size != vocabV) logitRow = FloatArray(vocabV)
+                                            val fb = outTensor.floatBuffer
+                                            for (t in 0 until framesT) {
+                                                fb.get(logitRow)
+                                                allLogProbs.add(CtcViterbiAligner.logSoftmaxFrame(logitRow))
+                                            }
                                         }
                                     }
                                 }
-                            }
 
-                            val frac = (chunkIdx + 1).toFloat() / totalChunks.toFloat()
-                            val pct = (15f + frac * 70f).coerceIn(15f, 85f)
-                            _state.value = _state.value.copy(
-                                progress = pct / 100f,
-                                stageLabel = "Alineando voz (${pct.roundToInt()} %)…",
-                            )
+                                val frac = (chunkIdx + 1).toFloat() / totalChunks.toFloat()
+                                val pct = (12f + frac * 73f).coerceIn(12f, 85f)
+                                _state.value = _state.value.copy(
+                                    progress = pct / 100f,
+                                    stageLabel = "Alineando voz (${pct.roundToInt()} %)…",
+                                )
+                            }
                         }
                     }
                 }
@@ -196,7 +209,7 @@ class ForcedLyricsAligner(
                     error("El modelo CTC no devolvió probabilidades de fotograma válidas.")
                 }
 
-                // 5. Ejecutar Viterbi DP sobre la matriz logProbs[T][V] (0.85 -> 0.96)
+                // 5. Ejecutar Viterbi DP sobre la matriz logProbs[T][V] (con OrtSession ya cerrada)
                 _state.value = _state.value.copy(
                     progress = 0.88f,
                     stageLabel = "Calculando marcas exactas por palabra…",
@@ -273,11 +286,17 @@ class ForcedLyricsAligner(
         return map to blankId
     }
 
-    /** Lee `vocals.wav` (PCM 16-bit estéreo o mono) en modo solo lectura y lo remuestrea a 16 kHz mono. */
-    private fun readWavToMono16k(wavFile: File): FloatArray {
+    private data class WavMeta(
+        val sampleRate: Int,
+        val channels: Int,
+        val dataOffset: Long,
+        val totalFrames: Int,
+    )
+
+    private fun parseWavHeader(wavFile: File): WavMeta {
         RandomAccessFile(wavFile, "r").use { raf ->
             val fileLen = raf.length()
-            if (fileLen <= 44L) return FloatArray(0)
+            if (fileLen <= 44L) return WavMeta(44_100, 2, 44L, 0)
             var sampleRate = 44_100
             var channels = 2
             var dataOffset = 44L
@@ -308,14 +327,67 @@ class ForcedLyricsAligner(
             val frameBytes = channels * 2
             val maxFrames = sampleRate * MAX_AUDIO_SECONDS
             val totalFrames = (dataBytes / frameBytes).toInt().coerceIn(0, maxFrames)
-            if (totalFrames <= 0) return FloatArray(0)
+            return WavMeta(sampleRate, channels, dataOffset, totalFrames)
+        }
+    }
 
-            val monoSrc = FloatArray(totalFrames)
-            raf.seek(dataOffset)
-            val ioBuf = ByteArray(64 * 1024)
-            var frameIdx = 0
-            while (frameIdx < totalFrames) {
-                val wantBytes = minOf(ioBuf.size, (totalFrames - frameIdx) * frameBytes)
+    /**
+     * Lector en streaming de `vocals.wav` que mezcla a mono y remuestrea a `16,000 Hz` por fragmentos
+     * usando una ventana deslizante fija de 16,384 muestras (~64 KB) sin cargar todo el WAV en RAM.
+     */
+    private class StreamingWavMono16kReader(
+        private val raf: RandomAccessFile,
+        private val meta: WavMeta,
+    ) {
+        private val frameBytes = meta.channels * 2
+        private val ratio = meta.sampleRate.toDouble() / CTC_SAMPLE_RATE.toDouble()
+        private val lastSrcIdx = (meta.totalFrames - 1).coerceAtLeast(0)
+
+        private val ioBuf = ByteArray(64 * 1024)
+        private val windowMono = FloatArray(16_384)
+        private var windowStart = -1
+        private var windowCount = 0
+
+        fun readChunk16k(outStart: Int, outLen: Int, dst: FloatArray) {
+            if (meta.totalFrames <= 0) {
+                dst.fill(0f, 0, outLen)
+                return
+            }
+            if (meta.sampleRate == CTC_SAMPLE_RATE) {
+                for (j in 0 until outLen) {
+                    val idx = (outStart + j).coerceIn(0, lastSrcIdx)
+                    dst[j] = sampleAt(idx)
+                }
+                return
+            }
+            for (j in 0 until outLen) {
+                val p = (outStart + j) * ratio
+                val i0 = p.toInt().coerceIn(0, lastSrcIdx)
+                val i1 = (i0 + 1).coerceAtMost(lastSrcIdx)
+                val frac = (p - i0).toFloat()
+                val s0 = sampleAt(i0)
+                val s1 = if (i1 == i0) s0 else sampleAt(i1)
+                dst[j] = s0 + (s1 - s0) * frac
+            }
+        }
+
+        private fun sampleAt(frameIdx: Int): Float {
+            if (windowStart >= 0 && frameIdx >= windowStart && frameIdx < windowStart + windowCount) {
+                return windowMono[frameIdx - windowStart]
+            }
+            refillWindow(frameIdx)
+            val rel = frameIdx - windowStart
+            return if (rel in 0 until windowCount) windowMono[rel] else 0f
+        }
+
+        private fun refillWindow(startFrame: Int) {
+            val clampedStart = startFrame.coerceIn(0, lastSrcIdx)
+            val wantFrames = minOf(windowMono.size, meta.totalFrames - clampedStart)
+            raf.seek(meta.dataOffset + clampedStart.toLong() * frameBytes)
+            var filled = 0
+            while (filled < wantFrames) {
+                val remainBytes = (wantFrames - filled) * frameBytes
+                val wantBytes = minOf(ioBuf.size, remainBytes)
                 val alignedWant = (wantBytes / frameBytes) * frameBytes
                 if (alignedWant <= 0) break
                 val r = raf.read(ioBuf, 0, alignedWant)
@@ -324,48 +396,36 @@ class ForcedLyricsAligner(
                 var off = 0
                 for (i in 0 until gotFrames) {
                     var sum = 0f
-                    for (c in 0 until channels) {
+                    for (c in 0 until meta.channels) {
                         val lo = ioBuf[off].toInt() and 0xFF
                         val hi = ioBuf[off + 1].toInt()
                         val s = ((hi shl 8) or lo).toShort()
                         sum += s / 32768f
                         off += 2
                     }
-                    monoSrc[frameIdx++] = sum / channels
+                    windowMono[filled++] = sum / meta.channels
                 }
             }
-
-            if (sampleRate == CTC_SAMPLE_RATE) return monoSrc
-            val outLen = ((monoSrc.size.toLong() * CTC_SAMPLE_RATE) / sampleRate).toInt().coerceAtLeast(1)
-            val out = FloatArray(outLen)
-            val ratio = sampleRate.toDouble() / CTC_SAMPLE_RATE.toDouble()
-            val lastIdx = monoSrc.lastIndex
-            for (i in 0 until outLen) {
-                val p = i * ratio
-                val i0 = p.toInt().coerceIn(0, lastIdx)
-                val i1 = (i0 + 1).coerceAtMost(lastIdx)
-                val f = (p - i0).toFloat()
-                out[i] = monoSrc[i0] + (monoSrc[i1] - monoSrc[i0]) * f
-            }
-            return out
+            windowStart = clampedStart
+            windowCount = filled
         }
     }
 
-    private fun normalizeZeroMeanUnitVar(x: FloatArray) {
-        if (x.isEmpty()) return
+    private fun normalizeZeroMeanUnitVar(x: FloatArray, len: Int) {
+        if (len <= 0) return
         var sum = 0.0
-        for (v in x) sum += v
-        val mean = (sum / x.size).toFloat()
+        for (i in 0 until len) sum += x[i]
+        val mean = (sum / len).toFloat()
         var varSum = 0.0
-        for (i in x.indices) {
+        for (i in 0 until len) {
             val d = x[i] - mean
             x[i] = d
             varSum += (d * d).toDouble()
         }
-        val std = sqrt(varSum / x.size + 1e-7).toFloat()
+        val std = sqrt(varSum / len + 1e-7).toFloat()
         if (std > 1e-5f) {
             val inv = 1f / std
-            for (i in x.indices) x[i] *= inv
+            for (i in 0 until len) x[i] *= inv
         }
     }
 }

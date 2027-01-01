@@ -23,6 +23,8 @@ import kotlinx.coroutines.launch
 import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.OutputStream
+import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
@@ -42,14 +44,16 @@ data class VocalSeparationState(
 )
 
 /**
- * Motor de Separación Vocal Offline (`UVR-MDX-NET` vía ONNX Runtime Android):
+ * Motor de Separación Vocal Offline (`UVR-MDX-NET` vía ONNX Runtime Android) en **streaming en disco**
+ * (Pulsar v1.6.1 — pico de heap JVM < 25 MB incluso en pistas > 10 minutos):
  *  - Lee el archivo original (`.flac`, `.mp3`, `.m4a`, `.wav`, `.ogg`) estrictamente en modo
- *    solo lectura (`MediaExtractor` + `MediaCodec`) a PCM estéreo `44,100 Hz` en `Dispatchers.Default`.
- *  - Jamás modifica, mueve ni borra el archivo original del usuario.
- *  - Ejecuta STFT -> `OrtSession` (`UVR-MDX-NET`) -> iSTFT por segmentos con *overlap-add* suave
- *    para controlar la RAM y eliminar artefactos en bordes.
- *  - Emite progreso `0%–100%` cancelable y guarda `instrumental.wav` y `vocals.wav` en
- *    `cacheDir/karaoke_stems/<songId>/`, aplicando la política LRU (máx. 15 canciones).
+ *    solo lectura (`MediaExtractor` + `MediaCodec`) y escribe PCM estéreo `44,100 Hz` 16-bit en
+ *    un archivo temporal `input_44k.pcm` en `cacheDir` (sin cargar toda la canción en RAM).
+ *  - Carga el modelo ONNX siempre por ruta de archivo (`modelFile.absolutePath`, memoria nativa C++).
+ *  - Ejecuta STFT -> `OrtSession` -> iSTFT segmento por segmento reutilizando los mismos búferes
+ *    `FloatArray`, manteniendo en RAM solo el solapamiento (*overlap-add*) de 1 segmento y escribiendo
+ *    cada bloque finalizado directamente en `instrumental.wav.tmp` y `vocals.wav.tmp`.
+ *  - Al terminar actualiza los 44 bytes del encabezado WAV, renombra de forma atómica y borra `input_44k.pcm`.
  */
 class VocalSeparatorEngine(
     private val context: Context,
@@ -61,6 +65,8 @@ class VocalSeparatorEngine(
         private const val OVERLAP_RATIO = 0.25f
         private const val MAX_DECODE_MINUTES = 15
         private const val MAX_SAMPLES_PER_CHANNEL = TARGET_SAMPLE_RATE * 60 * MAX_DECODE_MINUTES
+        private const val STEREO_16_FRAME_BYTES = 4
+        private const val WAV_HEADER_BYTES = 44
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -71,7 +77,8 @@ class VocalSeparatorEngine(
 
     /**
      * Inicia la separación vocal offline para [songId] (cancelable).
-     * Invoca [onFinished] en el hilo de trabajo si terminó correctamente.
+     * Cierra la `OrtSession` de UVR-MDX-NET antes de invocar [onFinished] para no solapar
+     * memoria nativa con el alineador CTC.
      */
     fun separateSong(
         songId: Long,
@@ -103,23 +110,32 @@ class VocalSeparatorEngine(
                 songId = songId,
                 songTitle = songTitle,
                 progress = 0.02f,
-                stageLabel = "Decodificando audio (solo lectura)…",
+                stageLabel = "Decodificando audio en streaming…",
             )
+            val stemFiles = modelManager.stemsForSong(songId)
+            stemFiles.dir.mkdirs()
+            val rawInputPcm = File(stemFiles.dir, "input_44k.pcm")
+            val tmpInst = File(stemFiles.dir, "instrumental.wav.tmp")
+            val tmpVoc = File(stemFiles.dir, "vocals.wav.tmp")
+
             try {
-                // 1. Decodificar archivo original en modo solo lectura a estéreo 44,100 Hz (0 % -> 15 %)
-                val (origL, origR) = decodeToStereo44k(sourceUri) { p ->
+                rawInputPcm.delete()
+                tmpInst.delete()
+                tmpVoc.delete()
+
+                // 1. Decodificar archivo original en solo lectura directo a input_44k.pcm (0 % -> 15 %)
+                val totalFrames = decodeToRawStereo44kPcm(sourceUri, rawInputPcm) { p ->
                     _state.value = _state.value.copy(
                         progress = (0.02f + p * 0.13f).coerceIn(0.02f, 0.15f),
-                        stageLabel = "Decodificando audio (solo lectura)…",
+                        stageLabel = "Decodificando audio en streaming…",
                     )
                 }
                 ensureActive()
-                val totalFrames = origL.size
                 if (totalFrames < TARGET_SAMPLE_RATE / 4) {
                     error("El archivo de audio es demasiado corto o no se pudo decodificar.")
                 }
 
-                // 2. Abrir sesión ONNX Runtime con hilos controlados para ARM64 (Xiaomi 15T)
+                // 2. Inferencia UVR-MDX-NET por streaming (solo ruta de archivo en memoria nativa C++)
                 _state.value = _state.value.copy(
                     progress = 0.16f,
                     stageLabel = "Cargando motor UVR-MDX-NET…",
@@ -127,18 +143,21 @@ class VocalSeparatorEngine(
                 val modelFile = modelManager.modelFile(slot)
                 val env = OrtEnvironment.getEnvironment()
                 val cores = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
-                val (instL, instR, vocL, vocR) = OrtSession.SessionOptions().use { opts ->
+
+                val writtenFrames = OrtSession.SessionOptions().use { opts ->
                     opts.setIntraOpNumThreads(cores)
                     opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
                     env.createSession(modelFile.absolutePath, opts).use { session ->
-                        runMdxInferenceOverlapAdd(
+                        runMdxStreamingOverlapAdd(
                             env = env,
                             session = session,
-                            origL = origL,
-                            origR = origR,
+                            rawInputPcm = rawInputPcm,
+                            totalFrames = totalFrames,
                             outputsInstrumental = slot.outputsInstrumental,
+                            tmpInst = tmpInst,
+                            tmpVoc = tmpVoc,
                         ) { frac ->
-                            val pct = (16f + frac * 76f).coerceIn(16f, 92f)
+                            val pct = (16f + frac * 78f).coerceIn(16f, 94f)
                             _state.value = _state.value.copy(
                                 progress = pct / 100f,
                                 stageLabel = "Separando voz (${pct.roundToInt()} %)…",
@@ -146,33 +165,23 @@ class VocalSeparatorEngine(
                         }
                     }
                 }
+                // OrtSession ya está cerrada aquí antes de finalizar WAVs e invocar onFinished (CTC)
                 ensureActive()
 
-                // 3. Escribir instrumental.wav y vocals.wav de forma atómica en caché privada (92 % -> 100 %)
+                // 3. Actualizar encabezados WAV (44 bytes) y confirmar archivos de forma atómica
                 _state.value = _state.value.copy(
-                    progress = 0.93f,
-                    stageLabel = "Guardando pistas separadas…",
+                    progress = 0.96f,
+                    stageLabel = "Finalizando pistas separadas…",
                 )
-                val stemFiles = modelManager.stemsForSong(songId)
-                stemFiles.dir.mkdirs()
+                patchStereoWav16Header(tmpInst, writtenFrames, TARGET_SAMPLE_RATE)
+                patchStereoWav16Header(tmpVoc, writtenFrames, TARGET_SAMPLE_RATE)
 
-                val tmpInst = File(stemFiles.dir, "instrumental.wav.tmp")
-                val tmpVoc = File(stemFiles.dir, "vocals.wav.tmp")
-                try {
-                    writeStereoWav16(tmpInst, instL, instR, TARGET_SAMPLE_RATE)
-                    _state.value = _state.value.copy(progress = 0.96f)
-                    writeStereoWav16(tmpVoc, vocL, vocR, TARGET_SAMPLE_RATE)
+                stemFiles.instrumentalWav.delete()
+                stemFiles.vocalsWav.delete()
+                check(tmpInst.renameTo(stemFiles.instrumentalWav)) { "No se pudo guardar instrumental.wav" }
+                check(tmpVoc.renameTo(stemFiles.vocalsWav)) { "No se pudo guardar vocals.wav" }
 
-                    stemFiles.instrumentalWav.delete()
-                    stemFiles.vocalsWav.delete()
-                    check(tmpInst.renameTo(stemFiles.instrumentalWav)) { "No se pudo guardar instrumental.wav" }
-                    check(tmpVoc.renameTo(stemFiles.vocalsWav)) { "No se pudo guardar vocals.wav" }
-                } catch (e: Throwable) {
-                    tmpInst.delete()
-                    tmpVoc.delete()
-                    throw e
-                }
-
+                rawInputPcm.delete()
                 modelManager.touchStems(songId)
                 modelManager.enforceStemCacheLru(protectedSongIds = setOf(songId))
 
@@ -185,12 +194,12 @@ class VocalSeparatorEngine(
                 )
                 onFinished(stemFiles)
             } catch (_: CancellationException) {
-                // Limpiar temporales si se canceló
-                val dir = modelManager.stemsForSong(songId).dir
-                File(dir, "instrumental.wav.tmp").delete()
-                File(dir, "vocals.wav.tmp").delete()
+                tmpInst.delete()
+                tmpVoc.delete()
                 _state.value = VocalSeparationState(running = false)
             } catch (t: Throwable) {
+                tmpInst.delete()
+                tmpVoc.delete()
                 _state.value = VocalSeparationState(
                     running = false,
                     songId = songId,
@@ -198,6 +207,7 @@ class VocalSeparatorEngine(
                     errorMessage = "Error al separar la voz: ${t.message ?: "formato no compatible"}",
                 )
             } finally {
+                rawInputPcm.delete()
                 activeJob = null
             }
         }
@@ -216,17 +226,23 @@ class VocalSeparatorEngine(
     }
 
     /**
-     * Ejecuta inferencia UVR-MDX-NET por segmentos con *overlap-add* cosenoidal para cero saltos
-     * y control estricto de memoria.
+     * Ejecuta inferencia UVR-MDX-NET por segmentos en **streaming directo desde/hacia disco**:
+     *  - Reutiliza un único búfer tensorial (`tensorBuf`) y búferes de 1 segmento (`origSegL/R`,
+     *    `recL/R`, `accL/R/W`), manteniendo el pico de heap JVM constante (~22 MB) sin importar
+     *    la duración de la canción.
+     *  - Como `overlap <= segLen / 2`, cada bloque `[0, step)` queda definitivo al cerrar el
+     *    segmento actual y se escribe de inmediato en [tmpInst] y [tmpVoc].
      */
-    private suspend fun runMdxInferenceOverlapAdd(
+    private suspend fun runMdxStreamingOverlapAdd(
         env: OrtEnvironment,
         session: OrtSession,
-        origL: FloatArray,
-        origR: FloatArray,
+        rawInputPcm: File,
+        totalFrames: Int,
         outputsInstrumental: Boolean,
+        tmpInst: File,
+        tmpVoc: File,
         onProgress: (Float) -> Unit,
-    ): QuadFloatArrays {
+    ): Int {
         val inputName = session.inputNames.first()
         val info = session.inputInfo[inputName]?.info as? TensorInfo
         val rawShape = info?.shape ?: longArrayOf(1L, 4L, 3072L, 256L)
@@ -244,7 +260,6 @@ class VocalSeparatorEngine(
         val segLen = stft.segmentSamples
         val overlap = (segLen * OVERLAP_RATIO).toInt().coerceIn(DEFAULT_HOP_SIZE, segLen / 2)
         val step = (segLen - overlap).coerceAtLeast(DEFAULT_HOP_SIZE)
-        val total = origL.size
 
         // Ventana de fundido trapezoidal con bordes cosenoidales para overlap-add limpio
         val fadeWindow = FloatArray(segLen) { i ->
@@ -255,99 +270,211 @@ class VocalSeparatorEngine(
             }
         }
 
-        val outModelL = FloatArray(total)
-        val outModelR = FloatArray(total)
-        val weightAcc = FloatArray(total)
-
         val segStarts = ArrayList<Int>()
         var pos = 0
-        while (pos < total) {
+        while (pos < totalFrames) {
             segStarts.add(pos)
-            if (pos + segLen >= total) break
+            if (pos + segLen >= totalFrames) break
             pos += step
         }
         val numSegs = segStarts.size.coerceAtLeast(1)
-        val segL = FloatArray(segLen)
-        val segR = FloatArray(segLen)
+
+        // Búferes fijos reutilizados en TODAS las iteraciones (O(1) RAM)
+        val origSegL = FloatArray(segLen)
+        val origSegR = FloatArray(segLen)
+        val recL = FloatArray(segLen)
+        val recR = FloatArray(segLen)
+        val accL = FloatArray(segLen)
+        val accR = FloatArray(segLen)
+        val accW = FloatArray(segLen)
+        val tensorBuf = FloatArray(stft.tensorElementCount)
+        val stftWork = stft.createWorkBuffers()
         val tensorShape = longArrayOf(1L, 4L, dimF.toLong(), dimT.toLong())
 
-        for ((segIdx, start) in segStarts.withIndex()) {
-            coroutineContext.ensureActive()
-            val copyCount = minOf(segLen, total - start)
-            System.arraycopy(origL, start, segL, 0, copyCount)
-            System.arraycopy(origR, start, segR, 0, copyCount)
-            if (copyCount < segLen) {
-                segL.fill(0f, copyCount, segLen)
-                segR.fill(0f, copyCount, segLen)
-            }
+        val ioReadBuf = ByteArray(64 * 1024)
+        val instChunk = ByteArray(16 * 1024)
+        val vocChunk = ByteArray(16 * 1024)
+        val blankHeader = ByteArray(WAV_HEADER_BYTES)
+        var writtenFrames = 0
 
-            val inputTensorData = stft.stftToMdxTensor(segL, segR)
-            val outputFlat = OnnxTensor.createTensor(env, FloatBuffer.wrap(inputTensorData), tensorShape).use { tensor ->
-                session.run(mapOf(inputName to tensor)).use { results ->
-                    val outTensor = results[0] as OnnxTensor
-                    val fb = outTensor.floatBuffer
-                    val arr = FloatArray(fb.remaining())
-                    fb.get(arr)
-                    arr
-                }
-            }
+        RandomAccessFile(rawInputPcm, "r").use { pcmRaf ->
+            BufferedOutputStream(FileOutputStream(tmpInst), 64 * 1024).use { instOut ->
+                BufferedOutputStream(FileOutputStream(tmpVoc), 64 * 1024).use { vocOut ->
+                    // Reservar 44 bytes iniciales para el encabezado RIFF/WAVE
+                    instOut.write(blankHeader)
+                    vocOut.write(blankHeader)
 
-            val (recL, recR) = stft.mdxTensorToStereo(outputFlat)
-            for (i in 0 until copyCount) {
-                val w = if (numSegs == 1) 1f else {
-                    when {
-                        segIdx == 0 && i < overlap -> 1f
-                        segIdx == numSegs - 1 && i >= copyCount - overlap -> 1f
-                        else -> fadeWindow[i]
+                    for ((segIdx, start) in segStarts.withIndex()) {
+                        coroutineContext.ensureActive()
+                        val copyCount = minOf(segLen, totalFrames - start)
+
+                        readStereo16Segment(
+                            raf = pcmRaf,
+                            startFrame = start,
+                            frameCount = copyCount,
+                            dstL = origSegL,
+                            dstR = origSegR,
+                            ioBuf = ioReadBuf,
+                        )
+                        if (copyCount < segLen) {
+                            origSegL.fill(0f, copyCount, segLen)
+                            origSegR.fill(0f, copyCount, segLen)
+                        }
+
+                        // STFT -> tensorBuf (sin nueva asignación de 12 MB)
+                        stft.stftToMdxTensorInto(origSegL, origSegR, tensorBuf, stftWork)
+
+                        // Inferencia ONNX reutilizando tensorBuf para la salida
+                        OnnxTensor.createTensor(env, FloatBuffer.wrap(tensorBuf), tensorShape).use { tensor ->
+                            session.run(mapOf(inputName to tensor)).use { results ->
+                                val outTensor = results[0] as OnnxTensor
+                                val fb = outTensor.floatBuffer
+                                val rem = fb.remaining()
+                                if (rem == tensorBuf.size) {
+                                    fb.get(tensorBuf)
+                                } else {
+                                    tensorBuf.fill(0f)
+                                    fb.get(tensorBuf, 0, minOf(rem, tensorBuf.size))
+                                }
+                            }
+                        }
+
+                        // iSTFT -> recL, recR (sin nuevas asignaciones)
+                        stft.mdxTensorToStereoInto(tensorBuf, recL, recR, stftWork)
+
+                        // Acumulación overlap-add sobre el segmento actual
+                        for (i in 0 until copyCount) {
+                            val w = if (numSegs == 1) 1f else {
+                                when {
+                                    segIdx == 0 && i < overlap -> 1f
+                                    segIdx == numSegs - 1 && i >= copyCount - overlap -> 1f
+                                    else -> fadeWindow[i]
+                                }
+                            }
+                            accL[i] += recL[i] * w
+                            accR[i] += recR[i] * w
+                            accW[i] += w
+                        }
+
+                        // Emitir inmediatamente el bloque definitivo directo a disco
+                        val emitCount = if (segIdx < numSegs - 1) minOf(step, copyCount) else copyCount
+                        var chunkOff = 0
+                        for (i in 0 until emitCount) {
+                            val w = accW[i]
+                            val mL = if (w > 1e-5f) (accL[i] / w).coerceIn(-1.2f, 1.2f) else 0f
+                            val mR = if (w > 1e-5f) (accR[i] / w).coerceIn(-1.2f, 1.2f) else 0f
+                            val iL: Float
+                            val iR: Float
+                            val vL: Float
+                            val vR: Float
+                            if (outputsInstrumental) {
+                                iL = mL.coerceIn(-1f, 1f)
+                                iR = mR.coerceIn(-1f, 1f)
+                                vL = (origSegL[i] - mL).coerceIn(-1f, 1f)
+                                vR = (origSegR[i] - mR).coerceIn(-1f, 1f)
+                            } else {
+                                vL = mL.coerceIn(-1f, 1f)
+                                vR = mR.coerceIn(-1f, 1f)
+                                iL = (origSegL[i] - mL).coerceIn(-1f, 1f)
+                                iR = (origSegR[i] - mR).coerceIn(-1f, 1f)
+                            }
+
+                            val qiL = (iL * 32767f).roundToInt().coerceIn(-32768, 32767)
+                            val qiR = (iR * 32767f).roundToInt().coerceIn(-32768, 32767)
+                            instChunk[chunkOff] = (qiL and 0xFF).toByte()
+                            instChunk[chunkOff + 1] = ((qiL ushr 8) and 0xFF).toByte()
+                            instChunk[chunkOff + 2] = (qiR and 0xFF).toByte()
+                            instChunk[chunkOff + 3] = ((qiR ushr 8) and 0xFF).toByte()
+
+                            val qvL = (vL * 32767f).roundToInt().coerceIn(-32768, 32767)
+                            val qvR = (vR * 32767f).roundToInt().coerceIn(-32768, 32767)
+                            vocChunk[chunkOff] = (qvL and 0xFF).toByte()
+                            vocChunk[chunkOff + 1] = ((qvL ushr 8) and 0xFF).toByte()
+                            vocChunk[chunkOff + 2] = (qvR and 0xFF).toByte()
+                            vocChunk[chunkOff + 3] = ((qvR ushr 8) and 0xFF).toByte()
+
+                            chunkOff += 4
+                            if (chunkOff == instChunk.size) {
+                                instOut.write(instChunk, 0, chunkOff)
+                                vocOut.write(vocChunk, 0, chunkOff)
+                                chunkOff = 0
+                            }
+                        }
+                        if (chunkOff > 0) {
+                            instOut.write(instChunk, 0, chunkOff)
+                            vocOut.write(vocChunk, 0, chunkOff)
+                        }
+                        writtenFrames += emitCount
+
+                        // Desplazar solo el solapamiento pendiente al inicio de accL/accR/accW
+                        val carryLen = (copyCount - emitCount).coerceAtLeast(0)
+                        if (carryLen > 0) {
+                            System.arraycopy(accL, emitCount, accL, 0, carryLen)
+                            System.arraycopy(accR, emitCount, accR, 0, carryLen)
+                            System.arraycopy(accW, emitCount, accW, 0, carryLen)
+                        }
+                        accL.fill(0f, carryLen, segLen)
+                        accR.fill(0f, carryLen, segLen)
+                        accW.fill(0f, carryLen, segLen)
+
+                        onProgress((segIdx + 1).toFloat() / numSegs.toFloat())
                     }
-                }
-                val dst = start + i
-                outModelL[dst] += recL[i] * w
-                outModelR[dst] += recR[i] * w
-                weightAcc[dst] += w
-            }
-            onProgress((segIdx + 1).toFloat() / numSegs.toFloat())
-        }
 
-        // Normalizar overlap-add y calcular el stem complementario exacto (mix = instrumental + vocals)
-        val instL = FloatArray(total)
-        val instR = FloatArray(total)
-        val vocL = FloatArray(total)
-        val vocR = FloatArray(total)
-        for (i in 0 until total) {
-            val w = weightAcc[i]
-            val mL = if (w > 1e-5f) (outModelL[i] / w).coerceIn(-1.2f, 1.2f) else 0f
-            val mR = if (w > 1e-5f) (outModelR[i] / w).coerceIn(-1.2f, 1.2f) else 0f
-            if (outputsInstrumental) {
-                instL[i] = mL.coerceIn(-1f, 1f)
-                instR[i] = mR.coerceIn(-1f, 1f)
-                vocL[i] = (origL[i] - mL).coerceIn(-1f, 1f)
-                vocR[i] = (origR[i] - mR).coerceIn(-1f, 1f)
-            } else {
-                vocL[i] = mL.coerceIn(-1f, 1f)
-                vocR[i] = mR.coerceIn(-1f, 1f)
-                instL[i] = (origL[i] - mL).coerceIn(-1f, 1f)
-                instR[i] = (origR[i] - mR).coerceIn(-1f, 1f)
+                    instOut.flush()
+                    vocOut.flush()
+                }
             }
         }
-        return QuadFloatArrays(instL, instR, vocL, vocR)
+        return writtenFrames
     }
 
-    private data class QuadFloatArrays(
-        val instL: FloatArray,
-        val instR: FloatArray,
-        val vocL: FloatArray,
-        val vocR: FloatArray,
-    )
+    /** Lee [frameCount] frames estéreo 16-bit LE desde [raf] a partir de [startFrame] usando [ioBuf]. */
+    private fun readStereo16Segment(
+        raf: RandomAccessFile,
+        startFrame: Int,
+        frameCount: Int,
+        dstL: FloatArray,
+        dstR: FloatArray,
+        ioBuf: ByteArray,
+    ) {
+        raf.seek(startFrame.toLong() * STEREO_16_FRAME_BYTES)
+        var filled = 0
+        while (filled < frameCount) {
+            val remainingBytes = (frameCount - filled) * STEREO_16_FRAME_BYTES
+            val want = minOf(ioBuf.size, remainingBytes)
+            val alignedWant = (want / STEREO_16_FRAME_BYTES) * STEREO_16_FRAME_BYTES
+            if (alignedWant <= 0) break
+            val read = raf.read(ioBuf, 0, alignedWant)
+            if (read <= 0) break
+            val gotFrames = read / STEREO_16_FRAME_BYTES
+            var off = 0
+            for (i in 0 until gotFrames) {
+                val lLo = ioBuf[off].toInt() and 0xFF
+                val lHi = ioBuf[off + 1].toInt()
+                val rLo = ioBuf[off + 2].toInt() and 0xFF
+                val rHi = ioBuf[off + 3].toInt()
+                dstL[filled] = ((lHi shl 8) or lLo).toShort().toFloat() / 32768f
+                dstR[filled] = ((rHi shl 8) or rLo).toShort().toFloat() / 32768f
+                filled++
+                off += 4
+            }
+        }
+        if (filled < frameCount) {
+            dstL.fill(0f, filled, frameCount)
+            dstR.fill(0f, filled, frameCount)
+        }
+    }
 
     /**
      * Decodifica cualquier pista (FLAC, MP3, M4A, WAV, OGG) en modo solo lectura con
-     * `MediaExtractor` + `MediaCodec` hacia PCM estéreo `44,100 Hz` (`FloatArray` L y R).
+     * `MediaExtractor` + `MediaCodec` y escribe PCM estéreo `44,100 Hz` 16-bit directamente en
+     * [destRawPcm] con remuestreo lineal en streaming (uso de RAM < 256 KB).
      */
-    private suspend fun decodeToStereo44k(
+    private suspend fun decodeToRawStereo44kPcm(
         uri: Uri,
+        destRawPcm: File,
         onProgress: (Float) -> Unit,
-    ): Pair<FloatArray, FloatArray> {
+    ): Int {
         val extractor = MediaExtractor()
         try {
             extractor.setDataSource(context, uri, null)
@@ -375,105 +502,104 @@ class VocalSeparatorEngine(
             var srcChannels = trackFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
             var pcmEncoding = android.media.AudioFormat.ENCODING_PCM_16BIT
 
-            val estFrames = if (durationUs > 0L) {
-                ((durationUs / 1_000_000.0) * srcSampleRate).toInt().coerceIn(44_100, MAX_SAMPLES_PER_CHANNEL)
-            } else {
-                srcSampleRate * 180
-            }
-            val leftAcc = FloatBufferGrowable(estFrames)
-            val rightAcc = FloatBufferGrowable(estFrames)
+            BufferedOutputStream(FileOutputStream(destRawPcm), 64 * 1024).use { outStream ->
+                val writer = StreamingStereo44kWriter(
+                    out = outStream,
+                    targetRate = TARGET_SAMPLE_RATE,
+                    maxFrames = MAX_SAMPLES_PER_CHANNEL,
+                )
+                writer.updateSourceRate(srcSampleRate)
 
-            val codec = MediaCodec.createDecoderByType(mime)
-            try {
-                codec.configure(trackFormat, null, null, 0)
-                codec.start()
+                val codec = MediaCodec.createDecoderByType(mime)
+                try {
+                    codec.configure(trackFormat, null, null, 0)
+                    codec.start()
 
-                val info = MediaCodec.BufferInfo()
-                var inputDone = false
-                var outputDone = false
-                var lastProgMs = 0L
+                    val info = MediaCodec.BufferInfo()
+                    var inputDone = false
+                    var outputDone = false
+                    var lastProgMs = 0L
 
-                while (!outputDone) {
-                    coroutineContext.ensureActive()
-                    if (!inputDone) {
-                        val inIdx = codec.dequeueInputBuffer(10_000L)
-                        if (inIdx >= 0) {
-                            val inBuf = codec.getInputBuffer(inIdx)!!
-                            val sampleSize = extractor.readSampleData(inBuf, 0)
-                            if (sampleSize < 0) {
-                                codec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                                inputDone = true
-                            } else {
-                                val pts = extractor.sampleTime
-                                codec.queueInputBuffer(inIdx, 0, sampleSize, pts, 0)
-                                extractor.advance()
-                            }
-                        }
-                    }
-
-                    val outIdx = codec.dequeueOutputBuffer(info, 10_000L)
-                    when {
-                        outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                            val fmt = codec.outputFormat
-                            if (fmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
-                                srcSampleRate = fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-                            }
-                            if (fmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
-                                srcChannels = fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
-                            }
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && fmt.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
-                                pcmEncoding = fmt.getInteger(MediaFormat.KEY_PCM_ENCODING)
-                            }
-                        }
-                        outIdx >= 0 -> {
-                            val outBuf = codec.getOutputBuffer(outIdx)
-                            if (outBuf != null && info.size > 0) {
-                                outBuf.position(info.offset)
-                                outBuf.limit(info.offset + info.size)
-                                outBuf.order(ByteOrder.LITTLE_ENDIAN)
-                                appendDecodedStereo(outBuf, srcChannels, pcmEncoding, leftAcc, rightAcc)
-                            }
-                            codec.releaseOutputBuffer(outIdx, false)
-
-                            if (durationUs > 0L) {
-                                val now = System.currentTimeMillis()
-                                if (now - lastProgMs >= 100L) {
-                                    lastProgMs = now
-                                    onProgress((info.presentationTimeUs.toFloat() / durationUs.toFloat()).coerceIn(0f, 1f))
+                    while (!outputDone) {
+                        coroutineContext.ensureActive()
+                        if (!inputDone) {
+                            val inIdx = codec.dequeueInputBuffer(10_000L)
+                            if (inIdx >= 0) {
+                                val inBuf = codec.getInputBuffer(inIdx)!!
+                                val sampleSize = extractor.readSampleData(inBuf, 0)
+                                if (sampleSize < 0) {
+                                    codec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                    inputDone = true
+                                } else {
+                                    val pts = extractor.sampleTime
+                                    codec.queueInputBuffer(inIdx, 0, sampleSize, pts, 0)
+                                    extractor.advance()
                                 }
                             }
-                            if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0 ||
-                                leftAcc.size >= MAX_SAMPLES_PER_CHANNEL
-                            ) {
-                                outputDone = true
+                        }
+
+                        val outIdx = codec.dequeueOutputBuffer(info, 10_000L)
+                        when {
+                            outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                                val fmt = codec.outputFormat
+                                if (fmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                                    srcSampleRate = fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                                    writer.updateSourceRate(srcSampleRate)
+                                }
+                                if (fmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                                    srcChannels = fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
+                                }
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
+                                    fmt.containsKey(MediaFormat.KEY_PCM_ENCODING)
+                                ) {
+                                    pcmEncoding = fmt.getInteger(MediaFormat.KEY_PCM_ENCODING)
+                                }
+                            }
+                            outIdx >= 0 -> {
+                                val outBuf = codec.getOutputBuffer(outIdx)
+                                if (outBuf != null && info.size > 0) {
+                                    outBuf.position(info.offset)
+                                    outBuf.limit(info.offset + info.size)
+                                    outBuf.order(ByteOrder.LITTLE_ENDIAN)
+                                    streamDecodedStereo(outBuf, srcChannels, pcmEncoding, writer)
+                                }
+                                codec.releaseOutputBuffer(outIdx, false)
+
+                                if (durationUs > 0L) {
+                                    val now = System.currentTimeMillis()
+                                    if (now - lastProgMs >= 100L) {
+                                        lastProgMs = now
+                                        onProgress(
+                                            (info.presentationTimeUs.toFloat() / durationUs.toFloat())
+                                                .coerceIn(0f, 1f)
+                                        )
+                                    }
+                                }
+                                if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0 ||
+                                    writer.writtenFrames >= MAX_SAMPLES_PER_CHANNEL
+                                ) {
+                                    outputDone = true
+                                }
                             }
                         }
                     }
+                } finally {
+                    runCatching { codec.stop() }
+                    runCatching { codec.release() }
                 }
-            } finally {
-                runCatching { codec.stop() }
-                runCatching { codec.release() }
-            }
-
-            val rawL = leftAcc.toFloatArray()
-            val rawR = rightAcc.toFloatArray()
-            return if (srcSampleRate == TARGET_SAMPLE_RATE) {
-                rawL to rawR
-            } else {
-                resampleLinear(rawL, srcSampleRate, TARGET_SAMPLE_RATE) to
-                    resampleLinear(rawR, srcSampleRate, TARGET_SAMPLE_RATE)
+                writer.flush()
+                return writer.writtenFrames
             }
         } finally {
             runCatching { extractor.release() }
         }
     }
 
-    private fun appendDecodedStereo(
+    private fun streamDecodedStereo(
         buf: ByteBuffer,
         channels: Int,
         pcmEncoding: Int,
-        left: FloatBufferGrowable,
-        right: FloatBufferGrowable,
+        writer: StreamingStereo44kWriter,
     ) {
         when (pcmEncoding) {
             android.media.AudioFormat.ENCODING_PCM_FLOAT -> {
@@ -483,8 +609,7 @@ class VocalSeparatorEngine(
                     val l = buf.float.coerceIn(-1f, 1f)
                     val r = if (channels >= 2) buf.float.coerceIn(-1f, 1f) else l
                     for (c in 2 until channels) buf.float
-                    left.add(l)
-                    right.add(r)
+                    writer.pushSample(l, r)
                 }
             }
             android.media.AudioFormat.ENCODING_PCM_24BIT_PACKED -> {
@@ -494,8 +619,7 @@ class VocalSeparatorEngine(
                     val l = read24(buf)
                     val r = if (channels >= 2) read24(buf) else l
                     for (c in 2 until channels) read24(buf)
-                    left.add(l)
-                    right.add(r)
+                    writer.pushSample(l, r)
                 }
             }
             android.media.AudioFormat.ENCODING_PCM_32BIT -> {
@@ -505,20 +629,17 @@ class VocalSeparatorEngine(
                     val l = (buf.int.toDouble() / 2147483648.0).toFloat().coerceIn(-1f, 1f)
                     val r = if (channels >= 2) (buf.int.toDouble() / 2147483648.0).toFloat().coerceIn(-1f, 1f) else l
                     for (c in 2 until channels) buf.int
-                    left.add(l)
-                    right.add(r)
+                    writer.pushSample(l, r)
                 }
             }
             else -> {
-                // Estándar ENCODING_PCM_16BIT
                 val frameBytes = channels * 2
                 val frames = buf.remaining() / frameBytes
                 for (i in 0 until frames) {
                     val l = buf.short.toFloat() / 32768f
                     val r = if (channels >= 2) buf.short.toFloat() / 32768f else l
                     for (c in 2 until channels) buf.short
-                    left.add(l)
-                    right.add(r)
+                    writer.pushSample(l, r)
                 }
             }
         }
@@ -531,30 +652,12 @@ class VocalSeparatorEngine(
         return (((b2 shl 16) or (b1 shl 8) or b0).toFloat() / 8388608f).coerceIn(-1f, 1f)
     }
 
-    private fun resampleLinear(src: FloatArray, srcRate: Int, dstRate: Int): FloatArray {
-        if (src.isEmpty() || srcRate <= 0 || srcRate == dstRate) return src
-        val outLen = ((src.size.toLong() * dstRate) / srcRate).toInt().coerceAtLeast(1)
-        val out = FloatArray(outLen)
-        val ratio = srcRate.toDouble() / dstRate.toDouble()
-        val lastIdx = src.lastIndex
-        for (i in 0 until outLen) {
-            val pos = i * ratio
-            val i0 = pos.toInt().coerceIn(0, lastIdx)
-            val i1 = (i0 + 1).coerceAtMost(lastIdx)
-            val frac = (pos - i0).toFloat()
-            out[i] = src[i0] + (src[i1] - src[i0]) * frac
-        }
-        return out
-    }
-
-    /** Escribe un archivo RIFF WAV PCM 16-bit estéreo estándar a [sampleRate] Hz. */
-    private fun writeStereoWav16(dest: File, left: FloatArray, right: FloatArray, sampleRate: Int) {
-        val frames = minOf(left.size, right.size)
-        val dataBytes = frames.toLong() * 4L // 2 canales * 2 bytes
+    /** Escribe en los primeros 44 bytes del archivo WAV el encabezado RIFF/WAVE con el tamaño exacto. */
+    private fun patchStereoWav16Header(wavFile: File, frames: Int, sampleRate: Int) {
+        val dataBytes = frames.toLong() * STEREO_16_FRAME_BYTES
         val riffChunkSize = (36L + dataBytes).toInt()
-        val byteRate = sampleRate * 4
-
-        val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN).apply {
+        val byteRate = sampleRate * STEREO_16_FRAME_BYTES
+        val header = ByteBuffer.allocate(WAV_HEADER_BYTES).order(ByteOrder.LITTLE_ENDIAN).apply {
             put("RIFF".toByteArray(Charsets.US_ASCII))
             putInt(riffChunkSize)
             put("WAVE".toByteArray(Charsets.US_ASCII))
@@ -564,46 +667,99 @@ class VocalSeparatorEngine(
             putShort(2) // Stereo
             putInt(sampleRate)
             putInt(byteRate)
-            putShort(4) // Block align = 2ch * 2bytes
+            putShort(STEREO_16_FRAME_BYTES.toShort()) // Block align = 2ch * 2bytes
             putShort(16) // Bits per sample
             put("data".toByteArray(Charsets.US_ASCII))
             putInt(dataBytes.toInt())
         }.array()
 
-        BufferedOutputStream(FileOutputStream(dest), 64 * 1024).use { out ->
-            out.write(header)
-            val chunk = ByteArray(16 * 1024)
-            var off = 0
-            for (i in 0 until frames) {
-                val ql = (left[i].coerceIn(-1f, 1f) * 32767f).roundToInt().coerceIn(-32768, 32767)
-                val qr = (right[i].coerceIn(-1f, 1f) * 32767f).roundToInt().coerceIn(-32768, 32767)
-                chunk[off++] = (ql and 0xFF).toByte()
-                chunk[off++] = ((ql ushr 8) and 0xFF).toByte()
-                chunk[off++] = (qr and 0xFF).toByte()
-                chunk[off++] = ((qr ushr 8) and 0xFF).toByte()
-                if (off == chunk.size) {
-                    out.write(chunk, 0, off)
-                    off = 0
-                }
-            }
-            if (off > 0) out.write(chunk, 0, off)
-            out.flush()
+        RandomAccessFile(wavFile, "rw").use { raf ->
+            raf.seek(0L)
+            raf.write(header)
         }
     }
 
-    private class FloatBufferGrowable(initialCapacity: Int) {
-        private var data = FloatArray(initialCapacity.coerceAtLeast(4096))
-        var size: Int = 0
+    /**
+     * Remuestreador estéreo lineal en streaming que escribe PCM 16-bit LE directo al disco
+     * con un búfer fijo de 16 KB (0 arreglos grandes en heap JVM).
+     */
+    private class StreamingStereo44kWriter(
+        private val out: OutputStream,
+        private val targetRate: Int,
+        private val maxFrames: Int,
+    ) {
+        private var srcRate: Int = targetRate
+        private var ratio: Double = 1.0
+        private var srcIdx: Long = 0L
+        private var hasPrev: Boolean = false
+        private var prevL: Float = 0f
+        private var prevR: Float = 0f
+        private var nextOutSrcPos: Double = 0.0
+
+        private val chunk = ByteArray(16 * 1024)
+        private var chunkOff = 0
+
+        var writtenFrames: Int = 0
             private set
 
-        fun add(v: Float) {
-            if (size >= data.size) {
-                val nextCap = (data.size + (data.size ushr 1)).coerceAtLeast(size + 4096)
-                data = data.copyOf(nextCap)
+        fun updateSourceRate(rate: Int) {
+            if (rate > 0) {
+                srcRate = rate
+                ratio = rate.toDouble() / targetRate.toDouble()
             }
-            data[size++] = v
         }
 
-        fun toFloatArray(): FloatArray = if (size == data.size) data else data.copyOf(size)
+        fun pushSample(l: Float, r: Float) {
+            if (writtenFrames >= maxFrames) return
+            if (srcRate == targetRate) {
+                emitFrame(l, r)
+                srcIdx++
+                return
+            }
+            if (!hasPrev) {
+                emitFrame(l, r)
+                prevL = l
+                prevR = r
+                hasPrev = true
+                nextOutSrcPos = ratio
+                srcIdx = 1L
+                return
+            }
+            val curPos = srcIdx.toDouble()
+            val prevPos = (srcIdx - 1L).toDouble()
+            while (nextOutSrcPos <= curPos && writtenFrames < maxFrames) {
+                val frac = (nextOutSrcPos - prevPos).toFloat().coerceIn(0f, 1f)
+                emitFrame(
+                    prevL + (l - prevL) * frac,
+                    prevR + (r - prevR) * frac,
+                )
+                nextOutSrcPos += ratio
+            }
+            prevL = l
+            prevR = r
+            srcIdx++
+        }
+
+        private fun emitFrame(l: Float, r: Float) {
+            val ql = (l.coerceIn(-1f, 1f) * 32767f).roundToInt().coerceIn(-32768, 32767)
+            val qr = (r.coerceIn(-1f, 1f) * 32767f).roundToInt().coerceIn(-32768, 32767)
+            chunk[chunkOff++] = (ql and 0xFF).toByte()
+            chunk[chunkOff++] = ((ql ushr 8) and 0xFF).toByte()
+            chunk[chunkOff++] = (qr and 0xFF).toByte()
+            chunk[chunkOff++] = ((qr ushr 8) and 0xFF).toByte()
+            writtenFrames++
+            if (chunkOff == chunk.size) {
+                out.write(chunk, 0, chunkOff)
+                chunkOff = 0
+            }
+        }
+
+        fun flush() {
+            if (chunkOff > 0) {
+                out.write(chunk, 0, chunkOff)
+                chunkOff = 0
+            }
+            out.flush()
+        }
     }
 }

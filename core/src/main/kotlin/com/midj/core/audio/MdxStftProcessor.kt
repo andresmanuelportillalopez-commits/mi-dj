@@ -26,17 +26,41 @@ class MdxStftProcessor(
     /** Longitud exacta en muestras de un segmento MDX-NET de [dimT] frames. */
     val segmentSamples: Int = (dimT - 1) * hopSize
 
+    /** Tamaño total del tensor NCHW `[1, 4, dimF, dimT]` aplanado. */
+    val tensorElementCount: Int = 4 * dimF * dimT
+
+    /** Búferes temporales reutilizables por segmento para evitar asignaciones repetidas en el heap JVM. */
+    class StftWorkBuffers(nFft: Int, segmentSamples: Int) {
+        internal val re = FloatArray(nFft)
+        internal val im = FloatArray(nFft)
+        internal val acc = FloatArray(segmentSamples + nFft)
+        internal val norm = FloatArray(segmentSamples + nFft)
+    }
+
+    fun createWorkBuffers(): StftWorkBuffers = StftWorkBuffers(nFft = nFft, segmentSamples = segmentSamples)
+
     /**
      * Calcula el tensor de entrada `[1, 4, dimF, dimT]` aplanado en orden NCHW (`FloatArray`)
      * a partir de un segmento estéreo `(left, right)` de longitud [segmentSamples].
      */
     fun stftToMdxTensor(left: FloatArray, right: FloatArray): FloatArray {
-        val planeSize = dimF * dimT
-        val out = FloatArray(4 * planeSize)
-        val pad = nFft / 2
+        val out = FloatArray(tensorElementCount)
+        stftToMdxTensorInto(left, right, out, createWorkBuffers())
+        return out
+    }
 
-        val re = FloatArray(nFft)
-        val im = FloatArray(nFft)
+    /** Variante sin asignaciones de [stftToMdxTensor] que escribe directamente en [outTensor]. */
+    fun stftToMdxTensorInto(
+        left: FloatArray,
+        right: FloatArray,
+        outTensor: FloatArray,
+        work: StftWorkBuffers = createWorkBuffers(),
+    ) {
+        val planeSize = dimF * dimT
+        require(outTensor.size >= 4 * planeSize) { "outTensor demasiado pequeño (${outTensor.size} < ${4 * planeSize})" }
+        val pad = nFft / 2
+        val re = work.re
+        val im = work.im
 
         for (ch in 0 until 2) {
             val src = if (ch == 0) left else right
@@ -54,12 +78,11 @@ class MdxStftProcessor(
                 fft(re, im, inverse = false)
                 for (f in 0 until dimF) {
                     val off = f * dimT + t
-                    out[rePlaneOffset + off] = re[f]
-                    out[imPlaneOffset + off] = im[f]
+                    outTensor[rePlaneOffset + off] = re[f]
+                    outTensor[imPlaneOffset + off] = im[f]
                 }
             }
         }
-        return out
     }
 
     /**
@@ -67,21 +90,31 @@ class MdxStftProcessor(
      * de salida MDX-NET `[1, 4, dimF, dimT]` mediante iSTFT + ventana Hann + normalización COLA.
      */
     fun mdxTensorToStereo(tensor4d: FloatArray): Pair<FloatArray, FloatArray> {
+        val outL = FloatArray(segmentSamples)
+        val outR = FloatArray(segmentSamples)
+        mdxTensorToStereoInto(tensor4d, outL, outR, createWorkBuffers())
+        return outL to outR
+    }
+
+    /** Variante sin asignaciones de [mdxTensorToStereo] que escribe directamente en [outL] y [outR]. */
+    fun mdxTensorToStereoInto(
+        tensor4d: FloatArray,
+        outL: FloatArray,
+        outR: FloatArray,
+        work: StftWorkBuffers = createWorkBuffers(),
+    ) {
         val planeSize = dimF * dimT
         val pad = nFft / 2
         val totalPadded = segmentSamples + 2 * pad
-        val outL = FloatArray(segmentSamples)
-        val outR = FloatArray(segmentSamples)
-
-        val re = FloatArray(nFft)
-        val im = FloatArray(nFft)
-        val acc = FloatArray(totalPadded)
-        val norm = FloatArray(totalPadded)
+        val re = work.re
+        val im = work.im
+        val acc = work.acc
+        val norm = work.norm
         val nyquistBin = nFft / 2
 
         for (ch in 0 until 2) {
-            acc.fill(0f)
-            norm.fill(0f)
+            acc.fill(0f, 0, totalPadded)
+            norm.fill(0f, 0, totalPadded)
             val rePlaneOffset = (ch * 2) * planeSize
             val imPlaneOffset = (ch * 2 + 1) * planeSize
 
@@ -119,7 +152,6 @@ class MdxStftProcessor(
                 dst[i] = if (d > 1e-6f) (acc[p] / d).coerceIn(-1.5f, 1.5f) else 0f
             }
         }
-        return outL to outR
     }
 
     private fun reflectSample(src: FloatArray, idx: Int): Float {

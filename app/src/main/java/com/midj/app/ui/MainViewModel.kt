@@ -691,6 +691,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** Ejecuta Alineación Forzada CTC palabra por palabra sobre vocals.wav y actualiza la UI al instante. */
     fun alignLyricsWithAi(trackId: Long) {
         if (trackId <= 0L) return
+        if (midj.vocalSeparator.state.value.running) {
+            _events.tryEmit(UndoMessage("Espera a que termine la separación vocal antes de alinear con IA."))
+            return
+        }
         if (!midj.aiModels.isModelReady(com.midj.app.ai.OnnxModelSlot.WORD_ALIGNER_CTC)) {
             _events.tryEmit(UndoMessage("Descarga el Alineador CTC (ONNX) en Ajustes → Karaoke y Letras."))
             return
@@ -747,6 +751,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             _events.tryEmit(UndoMessage("Descarga el Separador Vocal (ONNX) en Ajustes → Karaoke y Letras."))
             return
         }
+        // Asegura que la sesión CTC no siga viva en memoria nativa al iniciar UVR-MDX-NET
+        midj.forcedAligner.cancel()
         viewModelScope.launch {
             val track = withContext(Dispatchers.IO) { dao.track(trackId) } ?: return@launch
             midj.vocalSeparator.separateSong(

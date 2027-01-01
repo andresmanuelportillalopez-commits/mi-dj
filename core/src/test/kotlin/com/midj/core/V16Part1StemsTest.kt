@@ -85,4 +85,33 @@ class V16Part1StemsTest {
         assertTrue("Error reconstrucción L demasiado alto: $maxErrL", maxErrL < 0.02f)
         assertTrue("Error reconstrucción R demasiado alto: $maxErrR", maxErrR < 0.02f)
     }
+
+    @Test fun mdxStftReutilizacionDeBuferesProduceResultadoIdenticoEnMultiplesSegmentos() {
+        val proc = MdxStftProcessor(nFft = 384, hopSize = 96, dimF = 192, dimT = 16)
+        val n = proc.segmentSamples
+        val work = proc.createWorkBuffers()
+        val tensorBuf = FloatArray(proc.tensorElementCount)
+        val outL = FloatArray(n)
+        val outR = FloatArray(n)
+
+        for (seg in 0 until 3) {
+            val freqL = 330.0 + seg * 110.0
+            val freqR = 520.0 + seg * 90.0
+            val left = FloatArray(n) { i -> (0.45 * sin(2.0 * PI * freqL * i / 44_100.0)).toFloat() }
+            val right = FloatArray(n) { i -> (0.35 * sin(2.0 * PI * freqR * i / 44_100.0)).toFloat() }
+
+            val refTensor = proc.stftToMdxTensor(left, right)
+            proc.stftToMdxTensorInto(left, right, tensorBuf, work)
+            for (i in refTensor.indices) {
+                assertEquals(refTensor[i], tensorBuf[i], 0f)
+            }
+
+            val (refL, refR) = proc.mdxTensorToStereo(refTensor)
+            proc.mdxTensorToStereoInto(tensorBuf, outL, outR, work)
+            for (i in 0 until n) {
+                assertEquals(refL[i], outL[i], 0f)
+                assertEquals(refR[i], outR[i], 0f)
+            }
+        }
+    }
 }
