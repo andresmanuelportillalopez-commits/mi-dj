@@ -213,6 +213,29 @@ object KaraokeTimeline {
         return out
     }
 
+    /**
+     * Distribuye el progreso global (`0f..1f`) secuencialmente renglón por renglón:
+     * la línea `i` solo empieza a iluminarse cuando todas las líneas `0..i-1` llegaron al 100 %.
+     */
+    fun computeLineFillPx(lineWidths: FloatArray, progress: Float): FloatArray {
+        val result = FloatArray(lineWidths.size)
+        if (lineWidths.isEmpty()) return result
+        var totalWidth = 0f
+        for (w in lineWidths) {
+            if (w > 0f) totalWidth += w
+        }
+        if (totalWidth <= 0f) return result
+
+        val traveled = progress.coerceIn(0f, 1f) * totalWidth
+        var consumed = 0f
+        for (i in lineWidths.indices) {
+            val w = lineWidths[i].coerceAtLeast(0f)
+            result[i] = (traveled - consumed).coerceIn(0f, w)
+            consumed += w
+        }
+        return result
+    }
+
     private fun findNextSungLine(lines: List<LrcLine>, startIndex: Int): LrcLine? {
         for (i in startIndex until lines.size) {
             if (lines[i].text.isNotBlank()) return lines[i]

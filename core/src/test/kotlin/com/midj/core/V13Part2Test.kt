@@ -91,4 +91,40 @@ class V13Part2Test {
         assertEquals(2, shifted.activeIndex)
         assertEquals(22_100L, shifted.effectivePositionMs)
     }
+
+    @Test fun barridoKaraokeSecuencialRenglonPorRenglon() {
+        // Caso 2 líneas envueltas: ej. "It must've been something you" (300px) + "said" (100px) -> total 400px
+        val twoLines = floatArrayOf(300f, 100f)
+
+        val at0 = KaraokeTimeline.computeLineFillPx(twoLines, 0f)
+        assertEquals(0f, at0[0], 0.001f)
+        assertEquals(0f, at0[1], 0.001f)
+
+        // Al 50% (200px recorridos): la línea 1 aún va en 200/300px y la línea 2 debe estar estrictamente en 0px
+        val at50 = KaraokeTimeline.computeLineFillPx(twoLines, 0.5f)
+        assertEquals(200f, at50[0], 0.001f)
+        assertEquals(0f, at50[1], 0.001f)
+
+        // Al 75% (300px recorridos): la línea 1 termina (300px) y la línea 2 apenas está en 0px
+        val at75 = KaraokeTimeline.computeLineFillPx(twoLines, 0.75f)
+        assertEquals(300f, at75[0], 0.001f)
+        assertEquals(0f, at75[1], 0.001f)
+
+        // Al 87.5% (350px recorridos): línea 1 llena (300px) y línea 2 a la mitad (50px)
+        val at875 = KaraokeTimeline.computeLineFillPx(twoLines, 0.875f)
+        assertEquals(300f, at875[0], 0.001f)
+        assertEquals(50f, at875[1], 0.001f)
+
+        // Al 100%: ambas líneas completas
+        val at100 = KaraokeTimeline.computeLineFillPx(twoLines, 1f)
+        assertEquals(300f, at100[0], 0.001f)
+        assertEquals(100f, at100[1], 0.001f)
+
+        // Caso 3 líneas envueltas: [200px, 200px, 100px] = 500px; al 60% = 300px -> [200, 100, 0]
+        val threeLines = KaraokeTimeline.computeLineFillPx(floatArrayOf(200f, 200f, 100f), 0.6f)
+        assertEquals(200f, threeLines[0], 0.001f)
+        assertEquals(100f, threeLines[1], 0.001f)
+        assertEquals(0f, threeLines[2], 0.001f)
+    }
 }
+

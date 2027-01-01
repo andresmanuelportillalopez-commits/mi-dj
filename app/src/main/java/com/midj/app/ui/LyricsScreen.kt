@@ -687,7 +687,7 @@ private fun PolishedReadingSyncedView(
                                 isActive && (isBlankLine || timeline.showLeadInDots) -> {
                                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                         if (!isBlankLine) {
-                                            SweepLyricText(
+                                            KaraokeSweepText(
                                                 text = line.text,
                                                 sweepFraction = timeline.sweepFraction,
                                                 accentColor = accentColor,
@@ -704,7 +704,7 @@ private fun PolishedReadingSyncedView(
                                     }
                                 }
                                 isActive -> {
-                                    SweepLyricText(
+                                    KaraokeSweepText(
                                         text = line.text,
                                         sweepFraction = timeline.sweepFraction,
                                         accentColor = accentColor,

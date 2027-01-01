@@ -83,6 +83,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -112,11 +113,12 @@ private val StudioMuted = Color(0xFF9CA3AF)
 private val StudioSubMuted = Color(0xFF8E959B)
 
 /**
- * Texto activo con brillo sutil y barrido horizontal progresivo de `accentColor` sobre blanco puro.
- * Funciona tanto con timestamps por palabra como con interpolación suave por línea.
+ * Texto karaoke con barrido secuencial renglón por renglón usando `TextLayoutResult` (`onTextLayout`).
+ * Cuando un verso se envuelve en 2 o más líneas visuales, la línea `i` solo comienza a pintarse
+ * en `accentColor` cuando todas las líneas anteriores (`0..i-1`) ya llegaron al 100 %.
  */
 @Composable
-fun SweepLyricText(
+fun KaraokeSweepText(
     text: String,
     sweepFraction: Float,
     accentColor: Color,
@@ -125,7 +127,11 @@ fun SweepLyricText(
     textAlign: TextAlign = TextAlign.Center,
     modifier: Modifier = Modifier,
 ) {
-    val clamped = sweepFraction.coerceIn(0f, 1f)
+    val progress = sweepFraction.coerceIn(0f, 1f)
+    var layoutResult by remember(text, fontSize, lineHeight, textAlign) {
+        mutableStateOf<TextLayoutResult?>(null)
+    }
+
     val baseStyle = TextStyle(
         fontSize = fontSize,
         lineHeight = lineHeight,
@@ -137,16 +143,23 @@ fun SweepLyricText(
             blurRadius = 14f,
         ),
     )
-    Box(modifier = modifier, contentAlignment = if (textAlign == TextAlign.Center) Alignment.Center else Alignment.CenterStart) {
-        // Capa base: blanco limpio con brillo sutil
+
+    Box(
+        modifier = modifier,
+        contentAlignment = if (textAlign == TextAlign.Center) Alignment.Center else Alignment.CenterStart,
+    ) {
+        // Capa base: texto blanco con brillo sutil (también captura TextLayoutResult)
         Text(
             text = text,
             style = baseStyle,
             color = Color.White,
+            onTextLayout = { layoutResult = it },
             modifier = Modifier.fillMaxWidth(),
         )
-        // Capa barrida: recorte horizontal exacto en accentColor (sin artefactos ni saltos de layout)
-        if (clamped > 0.005f) {
+
+        // Capa iluminada en accentColor recortada independientemente renglón por renglón
+        val layout = layoutResult
+        if (progress > 0.002f && layout != null && layout.lineCount > 0) {
             Text(
                 text = text,
                 style = baseStyle,
@@ -154,8 +167,28 @@ fun SweepLyricText(
                 modifier = Modifier
                     .fillMaxWidth()
                     .drawWithContent {
-                        clipRect(right = size.width * clamped) {
-                            this@drawWithContent.drawContent()
+                        val lineCount = layout.lineCount
+                        val widths = FloatArray(lineCount) { i ->
+                            (layout.getLineRight(i) - layout.getLineLeft(i)).coerceAtLeast(0f)
+                        }
+                        val fills = KaraokeTimeline.computeLineFillPx(widths, progress)
+                        for (i in 0 until lineCount) {
+                            val filledPx = fills[i]
+                            if (filledPx <= 0.5f) continue
+                            val lineLeft = layout.getLineLeft(i)
+                            val lineWidth = widths[i]
+                            val clipLeft = 0f
+                            val clipRight = if (filledPx >= lineWidth - 0.5f) size.width else (lineLeft + filledPx)
+                            val clipTop = if (i == 0) 0f else layout.getLineTop(i)
+                            val clipBottom = if (i == lineCount - 1) size.height else layout.getLineBottom(i)
+                            clipRect(
+                                left = clipLeft,
+                                top = clipTop,
+                                right = clipRight,
+                                bottom = clipBottom,
+                            ) {
+                                this@drawWithContent.drawContent()
+                            }
                         }
                     },
             )
@@ -462,7 +495,7 @@ fun KaraokeStudioProView(
                             }
                         }
                     } else {
-                        SweepLyricText(
+                        KaraokeSweepText(
                             text = currLine.text,
                             sweepFraction = timeline.sweepFraction,
                             accentColor = accent,
