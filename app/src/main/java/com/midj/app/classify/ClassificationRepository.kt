@@ -744,6 +744,7 @@ class ClassificationRepository(private val db: AppDatabase) {
     suspend fun applyBulkTextImport(
         preview: BulkImportPreview,
         overwriteManual: Boolean,
+        markAsReviewed: Boolean = true,
         runLog: AnalysisRunLog? = null,
     ): BulkApplyResult {
         if (!preview.hasApplicableChanges) return BulkApplyResult(0, 0, 0)
@@ -815,11 +816,27 @@ class ClassificationRepository(private val db: AppDatabase) {
             }
         }
 
+        val reviewTargets = LinkedHashSet<Long>(touchedTrackIds)
+        reviewTargets += preview.matchedTrackIds
         if (touchedArtistIds.isNotEmpty()) {
-            touchedTrackIds += dao.trackIdsOfArtists(touchedArtistIds.toList())
+            val byArtists = dao.trackIdsOfArtists(touchedArtistIds.toList())
+            touchedTrackIds += byArtists
+            reviewTargets += byArtists
         }
-        if (touchedTrackIds.isNotEmpty() || touchedArtistIds.isNotEmpty()) {
-            recomputeRulesOnly(touchedTrackIds.toList(), touchedArtistIds.toList())
+        val allToRecompute = (touchedTrackIds + reviewTargets).toList()
+        if (allToRecompute.isNotEmpty() || touchedArtistIds.isNotEmpty()) {
+            recomputeRulesOnly(allToRecompute, touchedArtistIds.toList())
+        }
+
+        // Si el usuario dejó activo «Marcar canciones importadas como revisadas», limpia «Por revisar»
+        // en todas las pistas que coincidieron con artistas o excepciones importadas.
+        if (markAsReviewed && reviewTargets.isNotEmpty()) {
+            db.withTransaction {
+                reviewTargets.chunked(500).forEach { chunk ->
+                    dao.markTracksAsReviewed(chunk)
+                    dao.markDecadeConfirmed(chunk)
+                }
+            }
         }
 
         val result = BulkApplyResult(

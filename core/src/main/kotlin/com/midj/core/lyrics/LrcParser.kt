@@ -49,9 +49,11 @@ object LrcParser {
             val matches = TIME_TAG.findAll(line).toList()
             if (matches.isEmpty()) continue
 
-            val text = TIME_TAG.replace(line, "")
+            val bodyWithoutLineTags = TIME_TAG.replace(line, "")
+            val text = bodyWithoutLineTags
                 .replace(WORD_TIME_TAG, "")
                 .trim()
+            val wordTokens = parseWordTimestamps(bodyWithoutLineTags, offsetMs)
 
             for (m in matches) {
                 val min = m.groupValues[1].toLongOrNull() ?: continue
@@ -64,7 +66,11 @@ object LrcParser {
                     else -> (fracRaw.take(3).toLongOrNull() ?: 0L)
                 }
                 val totalMs = (min * 60_000L + sec * 1000L + fracMs - offsetMs).coerceAtLeast(0L)
-                parsed += LrcLine(timeMs = totalMs, text = text)
+                parsed += LrcLine(
+                    timeMs = totalMs,
+                    text = text,
+                    words = if (matches.size == 1) wordTokens else emptyList(),
+                )
             }
         }
 
@@ -115,5 +121,31 @@ object LrcParser {
     fun formatTimestamp(ms: Long): String {
         val totalSec = (ms / 1000L).coerceAtLeast(0L)
         return "%02d:%02d".format(totalSec / 60L, totalSec % 60L)
+    }
+
+    private val WORD_TIME_CAPTURE = Regex("""<(\d{1,3}):(\d{2})(?:[\.:](\d{1,3}))?>""")
+
+    private fun parseWordTimestamps(rawBody: String, offsetMs: Long): List<LrcWord> {
+        val matches = WORD_TIME_CAPTURE.findAll(rawBody).toList()
+        if (matches.isEmpty()) return emptyList()
+        val out = ArrayList<LrcWord>(matches.size)
+        for (i in matches.indices) {
+            val m = matches[i]
+            val min = m.groupValues[1].toLongOrNull() ?: continue
+            val sec = m.groupValues[2].toLongOrNull() ?: continue
+            val fracRaw = m.groupValues[3]
+            val fracMs = when (fracRaw.length) {
+                0 -> 0L
+                1 -> (fracRaw.toLongOrNull() ?: 0L) * 100L
+                2 -> (fracRaw.toLongOrNull() ?: 0L) * 10L
+                else -> (fracRaw.take(3).toLongOrNull() ?: 0L)
+            }
+            val startIdx = m.range.last + 1
+            val endIdx = if (i + 1 < matches.size) matches[i + 1].range.first else rawBody.length
+            val chunk = rawBody.substring(startIdx, endIdx)
+            val ts = (min * 60_000L + sec * 1000L + fracMs - offsetMs).coerceAtLeast(0L)
+            if (chunk.isNotEmpty()) out += LrcWord(timeMs = ts, text = chunk)
+        }
+        return out
     }
 }

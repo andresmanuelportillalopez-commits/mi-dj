@@ -1,8 +1,14 @@
 package com.midj.app.ui
 
+import android.Manifest
+import android.app.Activity
 import android.content.ClipboardManager
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.tween
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.pm.PackageManager
+import android.view.WindowManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -50,7 +56,6 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledIconButton
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
@@ -63,6 +68,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -71,6 +77,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -86,9 +93,13 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import com.midj.app.data.KaraokeDefaultMode
 import com.midj.app.lyrics.LyricsResolution
-import com.midj.app.ui.theme.Accent
-import com.midj.app.ui.theme.AccentCyan
+import com.midj.app.lyrics.VocalPitchMonitor
+import com.midj.app.ui.theme.LocalAccentColor
+import com.midj.core.lyrics.KaraokeTimeline
+import com.midj.core.lyrics.KaraokeTimelineState
 import com.midj.core.lyrics.LrcLine
 import com.midj.core.lyrics.LrcParser
 import com.midj.core.lyrics.LyricsCandidate
@@ -96,9 +107,13 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
- * Pantalla nativa de Letras en tiempo real (Karaoke) — AMOLED oscuro, cero WebView y cero claves API:
- *  - Carga bajo demanda: Caché local Room -> archivo `.lrc` hermano -> LRCLIB `/api/get` -> `/api/search` -> Pegar/Editar.
- *  - Sincronización en vivo con auto-scroll suave centrado y salto (seek) al tocar cualquier verso.
+ * Pantalla nativa de Letras en tiempo real de Pulsar (v1.3 Parte 2):
+ *  - Modo Lectura pulido (degradados superior/inferior, `• • •` en silencios > 4s, barrido horizontal
+ *    y control compacto de sincronía `-0.5s / +0.5s` persistido en Room por canción).
+ *  - Modo Estudio Pro (layout exacto de 9 bloques sobre `#050507`, afinador vocal YIN protegido
+ *    para Bluetooth A2DP, onda interactiva con marcadores de pausa y mezclador rápido).
+ *  - Bucle ligero de posición cada 33 ms (~30 fps) únicamente mientras está abierta y reproduciendo.
+ *  - `FLAG_KEEP_SCREEN_ON` vía `DisposableEffect` respetando la preferencia de Ajustes.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -108,8 +123,68 @@ fun LyricsScreen(
 ) {
     val player = vm.player
     val playerState by player.state.collectAsState()
+    val appearance by vm.appearance.collectAsState()
     val ui by vm.lyricsUi.collectAsState()
+    val accentColor = LocalAccentColor.current
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    // Modo inicial según Ajustes (Lectura o Estudio), conmutables al instante
+    var isStudioMode by rememberSaveable(appearance.karaokeDefaultMode) {
+        mutableStateOf(appearance.karaokeDefaultMode == KaraokeDefaultMode.STUDIO)
+    }
+
+    // Mantener pantalla encendida vía Window FLAG_KEEP_SCREEN_ON solo mientras LyricsScreen está visible
+    DisposableEffect(context, appearance.karaokeKeepScreenOn) {
+        val window = context.findActivity()?.window
+        if (appearance.karaokeKeepScreenOn) {
+            window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        onDispose {
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
+    // Monitor vocal YIN (protegido para Bluetooth A2DP) — liberado siempre al salir o cambiar a Lectura
+    val pitchMonitor = remember(context) { VocalPitchMonitor(context.applicationContext) }
+    val tunerState by pitchMonitor.state.collectAsState()
+
+    LaunchedEffect(appearance.karaokeMicSensitivity) {
+        pitchMonitor.updateSensitivity(appearance.karaokeMicSensitivity)
+    }
+    LaunchedEffect(isStudioMode) {
+        if (!isStudioMode && tunerState.isActive) {
+            pitchMonitor.stop()
+        }
+    }
+    DisposableEffect(pitchMonitor) {
+        onDispose { pitchMonitor.stop() }
+    }
+
+    // Permiso RECORD_AUDIO solicitado SOLO cuando el usuario toca el botón de micrófono del panel
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            pitchMonitor.start(scope, appearance.karaokeMicSensitivity)
+        }
+    }
+
+    fun toggleStudioMic() {
+        if (tunerState.isActive) {
+            pitchMonitor.stop()
+            return
+        }
+        val granted = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO,
+        ) == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            pitchMonitor.start(scope, appearance.karaokeMicSensitivity)
+        } else {
+            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
 
     val currentMediaId = playerState.queue.getOrNull(playerState.currentIndex)?.mediaId
     val currentTrackId = currentMediaId?.toLongOrNull() ?: -1L
@@ -121,198 +196,278 @@ fun LyricsScreen(
         }
     }
 
-    // Posición en alta frecuencia (120 ms) para sincronización Karaoke fluida
+    // Bucle ligero cada 33 ms (~30 fps) mientras isPlaying == true (estado local sin recomponer otras pantallas)
     var positionMs by remember { mutableLongStateOf(player.positionMs) }
     var draggingSeek by remember { mutableStateOf(false) }
     LaunchedEffect(playerState.isPlaying, playerState.currentIndex) {
         while (true) {
             if (!draggingSeek) positionMs = player.positionMs
-            delay(if (playerState.isPlaying) 120L else 400L)
-        }
-    }
-
-    // Color llamativo de acento (extraído de la carátula con contraste garantizado sobre negro AMOLED, o esmeralda)
-    var accentColor by remember { mutableStateOf(Accent) }
-    LaunchedEffect(playerState.artworkUri) {
-        val artUri = playerState.artworkUri
-        accentColor = if (artUri != null) {
-            extractAmbientColor(context, artUri)?.let { ensureReadableOnAmoled(it) } ?: Accent
-        } else {
-            Accent
+            delay(if (playerState.isPlaying) 33L else 250L)
         }
     }
 
     var showManualEditor by remember { mutableStateOf(false) }
+    val readyResolution = ui.resolution as? LyricsResolution.Ready
+    val currentOffsetMs = readyResolution?.offsetMs ?: 0L
 
-    Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
-        // Resplandor ambiental discreto arriba
-        Canvas(Modifier.fillMaxSize()) {
-            drawRect(
-                brush = Brush.radialGradient(
-                    colors = listOf(
-                        accentColor.copy(alpha = 0.22f),
-                        accentColor.copy(alpha = 0.06f),
-                        Color.Transparent,
-                    ),
-                    center = Offset(size.width / 2f, size.height * 0.14f),
-                    radius = size.width * 0.9f,
-                )
+    // Si estamos en Modo Estudio Pro y no está abierto el selector de búsqueda ni cargando
+    val showStudioLayout = isStudioMode &&
+        currentTrackId > 0L &&
+        !ui.loading &&
+        !ui.showSearchPicker &&
+        readyResolution != null &&
+        !readyResolution.parsed.instrumental
+
+    if (showStudioLayout && readyResolution != null) {
+        val timeline = remember(readyResolution.parsed.lines, positionMs, playerState.durationMs, currentOffsetMs) {
+            KaraokeTimeline.compute(
+                lines = readyResolution.parsed.lines,
+                positionMs = positionMs,
+                trackDurationMs = playerState.durationMs,
+                offsetMs = currentOffsetMs,
             )
         }
 
-        Column(Modifier.fillMaxSize().navigationBarsPadding()) {
-            TopAppBar(
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent),
-                navigationIcon = {
-                    IconButton(onClick = onBack, modifier = Modifier.size(52.dp)) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, "Volver")
-                    }
-                },
-                title = {
-                    Column {
-                        Text(
-                            playerState.title.ifEmpty { "Letras" },
-                            style = MaterialTheme.typography.titleMedium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        if (playerState.artist.isNotEmpty()) {
+        KaraokeStudioProView(
+            trackId = currentTrackId,
+            title = playerState.title,
+            artist = playerState.artist,
+            artworkUri = playerState.artworkUri,
+            parsed = readyResolution.parsed,
+            timeline = timeline,
+            offsetMs = currentOffsetMs,
+            positionMs = positionMs,
+            durationMs = playerState.durationMs,
+            isPlaying = playerState.isPlaying,
+            shuffle = playerState.shuffle,
+            repeatMode = playerState.repeatMode,
+            musicVolume = playerState.musicVolume,
+            micSensitivity = appearance.karaokeMicSensitivity,
+            tuner = tunerState,
+            onBack = onBack,
+            onSwitchToReading = { isStudioMode = false },
+            onOpenSearch = vm::openLyricsSearchPicker,
+            onOpenManualEdit = { showManualEditor = true },
+            onSeekTo = { ms ->
+                positionMs = ms
+                player.seekTo(ms)
+            },
+            onTogglePlay = player::togglePlay,
+            onPrev = player::previous,
+            onNext = player::next,
+            onToggleShuffle = player::toggleShuffle,
+            onCycleRepeat = player::cycleRepeat,
+            onMusicVolumeChange = player::setVolume,
+            onMicSensitivityChange = { pct ->
+                pitchMonitor.updateSensitivity(pct)
+                vm.setKaraokeMicSensitivity(pct)
+            },
+            onToggleMic = ::toggleStudioMic,
+            onAdjustOffset = { delta -> vm.adjustLyricsOffset(currentTrackId, delta) },
+            onResetOffset = { vm.setLyricsOffset(currentTrackId, 0L) },
+        )
+    } else {
+        // ==================== MODO LECTURA PULIDO / ESTADOS AUXILIARES ====================
+        val bgColor = MaterialTheme.colorScheme.background
+        Box(Modifier.fillMaxSize().background(bgColor)) {
+            Canvas(Modifier.fillMaxSize()) {
+                drawRect(
+                    brush = Brush.radialGradient(
+                        colors = listOf(
+                            accentColor.copy(alpha = 0.18f),
+                            accentColor.copy(alpha = 0.05f),
+                            Color.Transparent,
+                        ),
+                        center = Offset(size.width / 2f, size.height * 0.14f),
+                        radius = size.width * 0.9f,
+                    )
+                )
+            }
+
+            Column(Modifier.fillMaxSize().navigationBarsPadding()) {
+                TopAppBar(
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent),
+                    navigationIcon = {
+                        IconButton(onClick = onBack, modifier = Modifier.size(48.dp)) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, "Volver")
+                        }
+                    },
+                    title = {
+                        Column {
                             Text(
-                                playerState.artist,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                playerState.title.ifEmpty { "Letras" },
+                                style = MaterialTheme.typography.titleMedium,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
+                            if (playerState.artist.isNotEmpty()) {
+                                Text(
+                                    playerState.artist,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                         }
-                    }
-                },
-                actions = {
-                    if (currentTrackId > 0L) {
-                        IconButton(onClick = vm::openLyricsSearchPicker, modifier = Modifier.size(46.dp)) {
-                            Icon(Icons.Filled.Search, "Buscar versiones en LRCLIB")
+                    },
+                    actions = {
+                        if (currentTrackId > 0L) {
+                            IconButton(onClick = vm::openLyricsSearchPicker, modifier = Modifier.size(44.dp)) {
+                                Icon(Icons.Filled.Search, "Buscar versiones en LRCLIB")
+                            }
+                            IconButton(onClick = { showManualEditor = true }, modifier = Modifier.size(44.dp)) {
+                                Icon(Icons.Filled.Edit, "Pegar o editar letra")
+                            }
                         }
-                        IconButton(onClick = { showManualEditor = true }, modifier = Modifier.size(46.dp)) {
-                            Icon(Icons.Filled.Edit, "Pegar o editar letra")
-                        }
-                    }
-                },
-            )
+                    },
+                )
 
-            // Cuerpo principal
-            Box(Modifier.weight(1f).fillMaxWidth()) {
-                when {
-                    currentTrackId <= 0L -> {
-                        Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
-                            Text(
-                                "Reproduce una canción para ver su letra.",
-                                style = MaterialTheme.typography.bodyLarge,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                textAlign = TextAlign.Center,
-                            )
-                        }
-                    }
-                    ui.loading -> {
-                        Column(
-                            Modifier.fillMaxSize().padding(24.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.Center,
-                        ) {
-                            CircularProgressIndicator(color = accentColor)
-                            Spacer(Modifier.height(16.dp))
-                            Text(
-                                "Buscando letra…",
-                                style = MaterialTheme.typography.titleMedium,
-                            )
-                            Spacer(Modifier.height(6.dp))
-                            Text(
-                                "Revisando caché local, .lrc y LRCLIB",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    }
-                    ui.showSearchPicker -> {
-                        CandidatePickerView(
-                            initialQuery = ui.cleanedQuery,
-                            candidates = ui.searchCandidates,
-                            busy = ui.searchBusy,
-                            error = ui.searchError,
-                            canCancelToLyrics = ui.resolution is LyricsResolution.Ready,
-                            onSearch = { q -> vm.searchLyricsAlternatives(currentTrackId, q) },
-                            onPick = { cand -> vm.pickLyricsCandidate(currentTrackId, cand) },
-                            onOpenManualEditor = { showManualEditor = true },
-                            onCancel = vm::closeLyricsSearchPicker,
+                // Selector tipo pill limpio para alternar entre "Lectura" y "Estudio"
+                if (currentTrackId > 0L && readyResolution != null && !ui.showSearchPicker && !ui.loading) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 2.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        ReadingStudioModePill(
+                            isStudio = isStudioMode,
+                            accentColor = accentColor,
+                            onSelectStudio = { isStudioMode = it },
                         )
-                    }
-                    ui.resolution is LyricsResolution.Ready -> {
-                        val ready = ui.resolution as LyricsResolution.Ready
-                        val parsed = ready.parsed
-                        when {
-                            parsed.instrumental -> {
-                                InstrumentalLyricsView(
-                                    sourceLabel = ready.source.labelEs,
-                                    onSearchOther = vm::openLyricsSearchPicker,
-                                    onEditManual = { showManualEditor = true },
-                                )
-                            }
-                            parsed.isSynced -> {
-                                KaraokeSyncedLyricsView(
-                                    lines = parsed.lines,
-                                    positionMs = positionMs,
-                                    isPlaying = playerState.isPlaying,
-                                    accentColor = accentColor,
-                                    sourceLabel = ready.source.labelEs,
-                                    onSeekTo = { ms ->
-                                        positionMs = ms
-                                        player.seekTo(ms)
-                                    },
-                                )
-                            }
-                            else -> {
-                                PlainTextLyricsView(
-                                    text = parsed.plainText,
-                                    sourceLabel = ready.source.labelEs,
-                                    onSearchSynced = vm::openLyricsSearchPicker,
-                                    onEditManual = { showManualEditor = true },
-                                )
-                            }
+                        if (readyResolution.parsed.isSynced) {
+                            CompactSyncOffsetBar(
+                                offsetMs = currentOffsetMs,
+                                accentColor = accentColor,
+                                onMinus = { vm.adjustLyricsOffset(currentTrackId, -500L) },
+                                onReset = { vm.setLyricsOffset(currentTrackId, 0L) },
+                                onPlus = { vm.adjustLyricsOffset(currentTrackId, 500L) },
+                            )
                         }
-                    }
-                    ui.resolution is LyricsResolution.NotFound -> {
-                        val nf = ui.resolution as LyricsResolution.NotFound
-                        NotFoundLyricsView(
-                            message = nf.message,
-                            offline = nf.offline,
-                            onRetry = { vm.loadLyricsForTrack(currentTrackId, bypassCache = true) },
-                            onSearchManual = vm::openLyricsSearchPicker,
-                            onPasteEdit = { showManualEditor = true },
-                        )
                     }
                 }
-            }
 
-            // Controles compactos de reproducción en la parte inferior
-            if (playerState.hasMedia) {
-                LyricsMiniTransport(
-                    positionMs = positionMs,
-                    durationMs = playerState.durationMs,
-                    isPlaying = playerState.isPlaying,
-                    accentColor = accentColor,
-                    onSeekChange = { draggingSeek = true; positionMs = it },
-                    onSeekFinished = { draggingSeek = false; player.seekTo(positionMs) },
-                    onPrev = player::previous,
-                    onToggle = player::togglePlay,
-                    onNext = player::next,
-                )
+                // Cuerpo principal
+                Box(Modifier.weight(1f).fillMaxWidth()) {
+                    when {
+                        currentTrackId <= 0L -> {
+                            Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+                                Text(
+                                    "Reproduce una canción para ver su letra.",
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    textAlign = TextAlign.Center,
+                                )
+                            }
+                        }
+                        ui.loading -> {
+                            Column(
+                                Modifier.fillMaxSize().padding(24.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.Center,
+                            ) {
+                                CircularProgressIndicator(color = accentColor)
+                                Spacer(Modifier.height(16.dp))
+                                Text("Buscando letra…", style = MaterialTheme.typography.titleMedium)
+                                Spacer(Modifier.height(6.dp))
+                                Text(
+                                    "Revisando caché local, .lrc y LRCLIB",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                        ui.showSearchPicker -> {
+                            CandidatePickerView(
+                                initialQuery = ui.cleanedQuery,
+                                candidates = ui.searchCandidates,
+                                busy = ui.searchBusy,
+                                error = ui.searchError,
+                                canCancelToLyrics = ui.resolution is LyricsResolution.Ready,
+                                onSearch = { q -> vm.searchLyricsAlternatives(currentTrackId, q) },
+                                onPick = { cand -> vm.pickLyricsCandidate(currentTrackId, cand) },
+                                onOpenManualEditor = { showManualEditor = true },
+                                onCancel = vm::closeLyricsSearchPicker,
+                            )
+                        }
+                        readyResolution != null -> {
+                            val parsed = readyResolution.parsed
+                            when {
+                                parsed.instrumental -> {
+                                    InstrumentalLyricsView(
+                                        sourceLabel = readyResolution.source.labelEs,
+                                        onSearchOther = vm::openLyricsSearchPicker,
+                                        onEditManual = { showManualEditor = true },
+                                    )
+                                }
+                                parsed.isSynced -> {
+                                    val timeline = remember(parsed.lines, positionMs, playerState.durationMs, currentOffsetMs) {
+                                        KaraokeTimeline.compute(
+                                            lines = parsed.lines,
+                                            positionMs = positionMs,
+                                            trackDurationMs = playerState.durationMs,
+                                            offsetMs = currentOffsetMs,
+                                        )
+                                    }
+                                    PolishedReadingSyncedView(
+                                        lines = parsed.lines,
+                                        timeline = timeline,
+                                        offsetMs = currentOffsetMs,
+                                        isPlaying = playerState.isPlaying,
+                                        accentColor = accentColor,
+                                        backgroundColor = bgColor,
+                                        sourceLabel = readyResolution.source.labelEs,
+                                        onSeekTo = { ms ->
+                                            positionMs = ms
+                                            player.seekTo(ms)
+                                        },
+                                    )
+                                }
+                                else -> {
+                                    PlainTextLyricsView(
+                                        text = parsed.plainText,
+                                        sourceLabel = readyResolution.source.labelEs,
+                                        onSearchSynced = vm::openLyricsSearchPicker,
+                                        onEditManual = { showManualEditor = true },
+                                    )
+                                }
+                            }
+                        }
+                        ui.resolution is LyricsResolution.NotFound -> {
+                            val nf = ui.resolution as LyricsResolution.NotFound
+                            NotFoundLyricsView(
+                                message = nf.message,
+                                offline = nf.offline,
+                                onRetry = { vm.loadLyricsForTrack(currentTrackId, bypassCache = true) },
+                                onSearchManual = vm::openLyricsSearchPicker,
+                                onPasteEdit = { showManualEditor = true },
+                            )
+                        }
+                    }
+                }
+
+                // Controles compactos de reproducción en la parte inferior
+                if (playerState.hasMedia) {
+                    LyricsMiniTransport(
+                        positionMs = positionMs,
+                        durationMs = playerState.durationMs,
+                        isPlaying = playerState.isPlaying,
+                        accentColor = accentColor,
+                        onSeekChange = { draggingSeek = true; positionMs = it },
+                        onSeekFinished = { draggingSeek = false; player.seekTo(positionMs) },
+                        onPrev = player::previous,
+                        onToggle = player::togglePlay,
+                        onNext = player::next,
+                    )
+                }
             }
         }
     }
 
     if (showManualEditor && currentTrackId > 0L) {
-        val currentRaw = (ui.resolution as? LyricsResolution.Ready)?.let { r ->
-            r.rawSynced ?: r.rawPlain
-        }.orEmpty()
+        val currentRaw = readyResolution?.let { r -> r.rawSynced ?: r.rawPlain }.orEmpty()
         ManualLyricsDialog(
             initialText = currentRaw,
             trackTitle = playerState.title,
@@ -326,11 +481,117 @@ fun LyricsScreen(
 }
 
 @Composable
-private fun KaraokeSyncedLyricsView(
+private fun ReadingStudioModePill(
+    isStudio: Boolean,
+    accentColor: Color,
+    onSelectStudio: (Boolean) -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+    ) {
+        Row(
+            modifier = Modifier.padding(3.dp),
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            ModePillSegment("Lectura", selected = !isStudio, accentColor = accentColor) { onSelectStudio(false) }
+            ModePillSegment("Estudio", selected = isStudio, accentColor = accentColor) { onSelectStudio(true) }
+        }
+    }
+}
+
+@Composable
+private fun ModePillSegment(
+    label: String,
+    selected: Boolean,
+    accentColor: Color,
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(16.dp))
+            .background(if (selected) accentColor.copy(alpha = 0.20f) else Color.Transparent)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 5.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            fontSize = 12.sp,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+            color = if (selected) accentColor else MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+@Composable
+private fun CompactSyncOffsetBar(
+    offsetMs: Long,
+    accentColor: Color,
+    onMinus: () -> Unit,
+    onReset: () -> Unit,
+    onPlus: () -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+        ) {
+            Text(
+                text = "−0.5s",
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable(onClick = onMinus)
+                    .padding(horizontal = 7.dp, vertical = 4.dp),
+            )
+            Text(
+                text = formatOffsetSeconds(offsetMs),
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                color = if (offsetMs != 0L) accentColor else MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable(onClick = onReset)
+                    .padding(horizontal = 5.dp, vertical = 4.dp),
+            )
+            Text(
+                text = "+0.5s",
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable(onClick = onPlus)
+                    .padding(horizontal = 7.dp, vertical = 4.dp),
+            )
+        }
+    }
+}
+
+/**
+ * MODO LECTURA PULIDO (v1.3 Parte 2):
+ *  - Degradados superior (32.dp) e inferior (40.dp) hacia el color de fondo.
+ *  - Indicador `• • •` animado antes del primer verso y en pausas instrumentales `> 4000 ms`.
+ *  - Verso activo en `21.sp` Bold con brillo y barrido horizontal progresivo en `accentColor`.
+ *  - Versos inactivos en blanco al `38%` de opacidad; tocar cualquier verso hace seek exacto.
+ */
+@Composable
+private fun PolishedReadingSyncedView(
     lines: List<LrcLine>,
-    positionMs: Long,
+    timeline: KaraokeTimelineState,
+    offsetMs: Long,
     isPlaying: Boolean,
     accentColor: Color,
+    backgroundColor: Color,
     sourceLabel: String,
     onSeekTo: (Long) -> Unit,
 ) {
@@ -339,11 +600,8 @@ private fun KaraokeSyncedLyricsView(
     var viewportHeightPx by remember { mutableIntStateOf(0) }
     var userPausedAutoScroll by remember { mutableStateOf(false) }
 
-    val activeIndex = remember(lines, positionMs) {
-        LrcParser.findActiveLineIndex(lines, positionMs)
-    }
+    val activeIndex = timeline.activeIndex
 
-    // Detecta scroll manual para no pelear con el dedo del usuario y reanuda tras 3.5 s
     LaunchedEffect(listState.isScrollInProgress) {
         if (listState.isScrollInProgress) {
             userPausedAutoScroll = true
@@ -353,24 +611,24 @@ private fun KaraokeSyncedLyricsView(
         }
     }
 
-    // Auto-scroll suave manteniendo el verso activo centrado en pantalla
     LaunchedEffect(activeIndex, userPausedAutoScroll, viewportHeightPx) {
         if (activeIndex >= 0 && !userPausedAutoScroll && viewportHeightPx > 0) {
             val centerOffset = -(viewportHeightPx * 0.34f).toInt()
-            listState.animateScrollToItem(index = activeIndex, scrollOffset = centerOffset)
+            // +1 si mostramos el encabezado de puntos de entrada al inicio
+            val targetIdx = activeIndex + 1
+            listState.animateScrollToItem(index = targetIdx, scrollOffset = centerOffset)
         }
     }
 
     Box(Modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize()) {
-            // Insignia discreta del origen y ayuda táctil
             Row(
-                Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 2.dp),
+                Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 4.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    "Karaoke · $sourceLabel",
+                    "Lectura · $sourceLabel",
                     style = MaterialTheme.typography.labelMedium,
                     color = accentColor.copy(alpha = 0.85f),
                 )
@@ -381,72 +639,130 @@ private fun KaraokeSyncedLyricsView(
                 )
             }
 
-            LazyColumn(
-                state = listState,
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .onSizeChanged { viewportHeightPx = it.height },
-                contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 48.dp, bottom = 140.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                itemsIndexed(lines, key = { idx, line -> "${idx}_${line.timeMs}" }) { index, line ->
-                    val isActive = index == activeIndex
-                    val isPast = activeIndex >= 0 && index < activeIndex
-
-                    val targetColor = when {
-                        isActive -> accentColor
-                        isPast -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.32f)
-                        else -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.56f)
-                    }
-                    val animatedColor by animateColorAsState(
-                        targetValue = targetColor,
-                        animationSpec = tween(durationMillis = 220),
-                        label = "lyricLineColor",
-                    )
-
-                    val displayText = line.text.ifBlank { "♪  ♪  ♪" }
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(
-                                if (isActive) accentColor.copy(alpha = 0.13f) else Color.Transparent
-                            )
-                            .clickable {
-                                userPausedAutoScroll = false
-                                onSeekTo(line.timeMs)
+            Box(Modifier.weight(1f).fillMaxWidth()) {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .onSizeChanged { viewportHeightPx = it.height },
+                    contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 42.dp, bottom = 120.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    // Indicador inicial `• • •` antes del primer verso
+                    item(key = "lead_in_intro") {
+                        if (activeIndex < 0 && timeline.showLeadInDots) {
+                            Box(
+                                Modifier.fillMaxWidth().padding(vertical = 12.dp),
+                                contentAlignment = Alignment.CenterStart,
+                            ) {
+                                LeadInDotsIndicator(
+                                    progress = timeline.leadInProgress,
+                                    accentColor = accentColor,
+                                )
                             }
-                            .padding(horizontal = 12.dp, vertical = if (isActive) 10.dp else 7.dp),
-                    ) {
-                        Text(
-                            text = displayText,
-                            style = if (isActive) {
-                                MaterialTheme.typography.headlineSmall.copy(
-                                    fontWeight = FontWeight.Bold,
-                                    lineHeight = 32.sp,
+                        } else {
+                            Spacer(Modifier.height(2.dp))
+                        }
+                    }
+
+                    itemsIndexed(lines, key = { idx, line -> "${idx}_${line.timeMs}" }) { index, line ->
+                        val isActive = index == activeIndex
+                        val isBlankLine = line.text.isBlank()
+
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(
+                                    if (isActive && !isBlankLine) accentColor.copy(alpha = 0.11f)
+                                    else Color.Transparent
                                 )
-                            } else {
-                                MaterialTheme.typography.titleMedium.copy(
-                                    fontWeight = FontWeight.Medium,
-                                    lineHeight = 26.sp,
-                                )
-                            },
-                            color = animatedColor,
-                        )
+                                .clickable {
+                                    userPausedAutoScroll = false
+                                    onSeekTo((line.timeMs - offsetMs).coerceAtLeast(0L))
+                                }
+                                .padding(horizontal = 12.dp, vertical = if (isActive) 10.dp else 6.dp),
+                        ) {
+                            when {
+                                isActive && (isBlankLine || timeline.showLeadInDots) -> {
+                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        if (!isBlankLine) {
+                                            SweepLyricText(
+                                                text = line.text,
+                                                sweepFraction = timeline.sweepFraction,
+                                                accentColor = accentColor,
+                                                fontSize = 21.sp,
+                                                lineHeight = 29.sp,
+                                                textAlign = TextAlign.Start,
+                                                modifier = Modifier.fillMaxWidth(),
+                                            )
+                                        }
+                                        LeadInDotsIndicator(
+                                            progress = timeline.leadInProgress,
+                                            accentColor = accentColor,
+                                        )
+                                    }
+                                }
+                                isActive -> {
+                                    SweepLyricText(
+                                        text = line.text,
+                                        sweepFraction = timeline.sweepFraction,
+                                        accentColor = accentColor,
+                                        fontSize = 21.sp,
+                                        lineHeight = 29.sp,
+                                        textAlign = TextAlign.Start,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                }
+                                else -> {
+                                    Text(
+                                        text = line.text.ifBlank { "♪  ♪  ♪" },
+                                        fontSize = 16.sp,
+                                        lineHeight = 24.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = Color.White.copy(alpha = 0.38f),
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
+
+                // Degradado suave en borde superior (32.dp)
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .fillMaxWidth()
+                        .height(32.dp)
+                        .background(
+                            Brush.verticalGradient(
+                                colors = listOf(backgroundColor, Color.Transparent)
+                            )
+                        ),
+                )
+
+                // Degradado suave en borde inferior (40.dp)
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .height(40.dp)
+                        .background(
+                            Brush.verticalGradient(
+                                colors = listOf(Color.Transparent, backgroundColor)
+                            )
+                        ),
+                )
             }
         }
 
-        // Botón flotante para volver al verso activo si el usuario desplazó manualmente
         if (userPausedAutoScroll && activeIndex >= 0 && isPlaying) {
             AssistChip(
                 onClick = {
                     userPausedAutoScroll = false
                     scope.launch {
                         val centerOffset = -(viewportHeightPx * 0.34f).toInt()
-                        listState.animateScrollToItem(index = activeIndex, scrollOffset = centerOffset)
+                        listState.animateScrollToItem(index = activeIndex + 1, scrollOffset = centerOffset)
                     }
                 },
                 label = { Text("Seguir letra") },
@@ -521,7 +837,7 @@ private fun InstrumentalLyricsView(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Icon(Icons.Filled.MusicNote, null, tint = Accent, modifier = Modifier.size(56.dp))
+            Icon(Icons.Filled.MusicNote, null, tint = LocalAccentColor.current, modifier = Modifier.size(56.dp))
             Text("Pista instrumental", style = MaterialTheme.typography.titleLarge)
             Text(
                 "Origen: $sourceLabel",
@@ -554,7 +870,7 @@ private fun NotFoundLyricsView(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                Icon(MiDjIcons.Lyrics, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(44.dp))
+                Icon(MiDjIcons.Lyrics, null, tint = LocalAccentColor.current, modifier = Modifier.size(44.dp))
                 Text(
                     if (offline) "Sin letra en caché local" else "No encontramos una coincidencia exacta",
                     style = MaterialTheme.typography.titleMedium,
@@ -603,6 +919,7 @@ private fun CandidatePickerView(
     onOpenManualEditor: () -> Unit,
     onCancel: () -> Unit,
 ) {
+    val accent = LocalAccentColor.current
     var queryDraft by remember(initialQuery) { mutableStateOf(initialQuery) }
 
     Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
@@ -650,7 +967,7 @@ private fun CandidatePickerView(
 
         if (busy) {
             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator(color = Accent)
+                CircularProgressIndicator(color = accent)
             }
         } else {
             LazyColumn(
@@ -675,7 +992,7 @@ private fun CandidatePickerView(
                         color = MaterialTheme.colorScheme.surfaceContainer,
                         border = BorderStroke(
                             1.dp,
-                            if (cand.hasSynced) Accent.copy(alpha = 0.45f)
+                            if (cand.hasSynced) accent.copy(alpha = 0.45f)
                             else MaterialTheme.colorScheme.outlineVariant,
                         ),
                         modifier = Modifier.fillMaxWidth(),
@@ -705,7 +1022,7 @@ private fun CandidatePickerView(
                                 Text(
                                     badge,
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = if (cand.hasSynced) Accent else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    color = if (cand.hasSynced) accent else MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
                             val sub = listOfNotNull(
@@ -746,6 +1063,7 @@ private fun ManualLyricsDialog(
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
+    val accent = LocalAccentColor.current
     var draft by remember(initialText) { mutableStateOf(initialText) }
     val preview = remember(draft) { LrcParser.parse(draft) }
 
@@ -774,7 +1092,7 @@ private fun ManualLyricsDialog(
                     Text(
                         status,
                         style = MaterialTheme.typography.labelMedium,
-                        color = if (preview.isSynced) Accent else MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = if (preview.isSynced) accent else MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.weight(1f),
                     )
                     TextButton(
@@ -858,7 +1176,7 @@ private fun LyricsMiniTransport(
                         shape = CircleShape,
                         colors = IconButtonDefaults.filledIconButtonColors(
                             containerColor = accentColor,
-                            contentColor = Color.Black,
+                            contentColor = MaterialTheme.colorScheme.onPrimary,
                         ),
                         modifier = Modifier.size(52.dp),
                     ) {
@@ -882,15 +1200,8 @@ private fun LyricsMiniTransport(
     }
 }
 
-/** Asegura que el color extraído de la carátula sea suficientemente luminoso y legible sobre AMOLED #000000. */
-private fun ensureReadableOnAmoled(c: Color): Color {
-    val luma = 0.299f * c.red + 0.587f * c.green + 0.114f * c.blue
-    if (luma >= 0.48f) return c
-    val boost = (0.58f - luma).coerceIn(0f, 0.55f)
-    return Color(
-        red = (c.red + boost).coerceIn(0f, 1f),
-        green = (c.green + boost).coerceIn(0f, 1f),
-        blue = (c.blue + boost).coerceIn(0f, 1f),
-        alpha = 1f,
-    )
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
 }

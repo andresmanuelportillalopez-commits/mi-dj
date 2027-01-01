@@ -54,12 +54,29 @@ enum class AppLanguage(val code: String) {
     }
 }
 
+enum class KaraokeDefaultMode(val id: String, val labelEs: String, val labelEn: String) {
+    READ("read", "Lectura", "Reading"),
+    STUDIO("studio", "Estudio", "Studio");
+
+    companion object {
+        fun fromId(raw: String?): KaraokeDefaultMode =
+            entries.firstOrNull { it.id == raw } ?: READ
+    }
+}
+
 data class AppearanceSettings(
     val coverStyle: CoverStyle = CoverStyle.AMOLED_PURE,
     val fontScale: AppFontScale = AppFontScale.NORMAL,
     val language: AppLanguage = AppLanguage.ES,
     val visualizerEnabled: Boolean = true,
     val advancedFiltersDefault: Boolean = false,
+    // v1.3: Motor unificado de acento, AMOLED puro, notificación Media3 y preferencias Karaoke
+    val accentMode: com.midj.core.theme.AccentMode = com.midj.core.theme.AccentMode.DYNAMIC,
+    val amoledPureBlack: Boolean = true,
+    val notificationExtraControls: Boolean = true,
+    val karaokeDefaultMode: KaraokeDefaultMode = KaraokeDefaultMode.READ,
+    val karaokeKeepScreenOn: Boolean = true,
+    val karaokeMicSensitivity: Int = 65,
 )
 
 class SettingsRepository(private val context: Context) {
@@ -94,6 +111,14 @@ class SettingsRepository(private val context: Context) {
     private val kLibSortField = stringPreferencesKey("lib_sort_field")
     private val kLibSortDirection = stringPreferencesKey("lib_sort_direction")
     private val kLibSortArtistHeaders = booleanPreferencesKey("lib_sort_artist_headers")
+
+    // v1.3: Pulsar AccentTheme, AMOLED puro, notificación Media3 y Karaoke
+    private val kAccentMode = stringPreferencesKey("accent_mode")
+    private val kAmoledPureBlack = booleanPreferencesKey("amoled_pure_black")
+    private val kNotifExtraControls = booleanPreferencesKey("notif_extra_controls")
+    private val kKaraokeMode = stringPreferencesKey("karaoke_default_mode")
+    private val kKaraokeKeepScreenOn = booleanPreferencesKey("karaoke_keep_screen_on")
+    private val kKaraokeMicSens = intPreferencesKey("karaoke_mic_sensitivity")
 
     val folderUri: Flow<String?> = context.dataStore.data.map { it[kFolder] }
 
@@ -154,7 +179,7 @@ class SettingsRepository(private val context: Context) {
         }
     }
 
-    // ---------- v1.1: Apariencia, Idioma y Ordenamiento ----------
+    // ---------- v1.1–v1.3: Apariencia, Acento, Notificación Media3 y Karaoke ----------
     val appearance: Flow<AppearanceSettings> = context.dataStore.data.map { p ->
         AppearanceSettings(
             coverStyle = CoverStyle.fromId(p[kCoverStyle]),
@@ -162,7 +187,17 @@ class SettingsRepository(private val context: Context) {
             language = AppLanguage.fromCode(p[kLanguage]),
             visualizerEnabled = p[kVisualizerEnabled] ?: true,
             advancedFiltersDefault = p[kAdvancedFilters] ?: false,
+            accentMode = com.midj.core.theme.AccentMode.fromId(p[kAccentMode]),
+            amoledPureBlack = p[kAmoledPureBlack] ?: true,
+            notificationExtraControls = p[kNotifExtraControls] ?: true,
+            karaokeDefaultMode = KaraokeDefaultMode.fromId(p[kKaraokeMode]),
+            karaokeKeepScreenOn = p[kKaraokeKeepScreenOn] ?: true,
+            karaokeMicSensitivity = (p[kKaraokeMicSens] ?: 65).coerceIn(0, 100),
         )
+    }
+
+    val notificationExtraControls: Flow<Boolean> = context.dataStore.data.map { p ->
+        p[kNotifExtraControls] ?: true
     }
 
     val sortConfig: Flow<com.midj.core.filter.TrackSortConfig> = context.dataStore.data.map { p ->
@@ -223,6 +258,30 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setAdvancedFiltersDefault(enabled: Boolean) {
         context.dataStore.edit { it[kAdvancedFilters] = enabled }
+    }
+
+    suspend fun setAccentMode(mode: com.midj.core.theme.AccentMode) {
+        context.dataStore.edit { it[kAccentMode] = mode.id }
+    }
+
+    suspend fun setAmoledPureBlack(enabled: Boolean) {
+        context.dataStore.edit { it[kAmoledPureBlack] = enabled }
+    }
+
+    suspend fun setNotificationExtraControls(enabled: Boolean) {
+        context.dataStore.edit { it[kNotifExtraControls] = enabled }
+    }
+
+    suspend fun setKaraokeDefaultMode(mode: KaraokeDefaultMode) {
+        context.dataStore.edit { it[kKaraokeMode] = mode.id }
+    }
+
+    suspend fun setKaraokeKeepScreenOn(enabled: Boolean) {
+        context.dataStore.edit { it[kKaraokeKeepScreenOn] = enabled }
+    }
+
+    suspend fun setKaraokeMicSensitivity(percent: Int) {
+        context.dataStore.edit { it[kKaraokeMicSens] = percent.coerceIn(0, 100) }
     }
 
     // ---------- IA y MusicBrainz ----------

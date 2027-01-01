@@ -219,7 +219,7 @@ private fun EmptyFolderState(onPickFolder: () -> Unit) {
                 tint = MaterialTheme.colorScheme.primary)
             Text("Elige tu carpeta de música", style = MaterialTheme.typography.titleLarge)
             Text(
-                "Mi DJ solo lee tus archivos. Nunca los borra, mueve ni modifica.",
+                "Pulsar solo lee tus archivos. Nunca los borra, mueve ni modifica.",
                 style = MaterialTheme.typography.bodyLarge,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

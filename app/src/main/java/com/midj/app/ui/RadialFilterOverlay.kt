@@ -56,10 +56,9 @@ import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
-import com.midj.app.ui.theme.Accent
-import com.midj.app.ui.theme.AccentCyan
 import com.midj.core.Taxonomy
 import com.midj.core.classify.Countries
 import com.midj.core.classify.Languages
@@ -216,7 +215,7 @@ fun RadialFilterOverlay(
                                     if (showMoreListFor != null) showMoreListFor = null
                                     else activeDim = null
                                 }) {
-                                    Icon(Icons.AutoMirrored.Filled.ArrowBack, s.back, tint = Accent)
+                                    Icon(Icons.AutoMirrored.Filled.ArrowBack, s.back, tint = MaterialTheme.colorScheme.primary)
                                 }
                             }
                             Column {
@@ -235,7 +234,7 @@ fun RadialFilterOverlay(
                                 Text(
                                     "$filteredCount ${s.exactTracksSuffix}",
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = Accent,
+                                    color = MaterialTheme.colorScheme.primary,
                                 )
                             }
                         }
@@ -355,7 +354,7 @@ fun RadialFilterOverlay(
                                         Text(
                                             "(${opt.count})",
                                             style = MaterialTheme.typography.bodyMedium,
-                                            color = Accent,
+                                            color = MaterialTheme.colorScheme.primary,
                                         )
                                     }
                                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -412,13 +411,15 @@ private fun CenterPlayHub(
     label: String,
     onClick: () -> Unit,
 ) {
+    val accent = MaterialTheme.colorScheme.primary
+    val accent2 = MaterialTheme.colorScheme.secondary
     Surface(
         onClick = onClick,
         shape = CircleShape,
         color = if (count > 0) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainer,
         border = BorderStroke(
             2.dp,
-            Brush.linearGradient(listOf(Accent, AccentCyan)),
+            Brush.linearGradient(listOf(accent, accent2)),
         ),
         modifier = Modifier.size(124.dp),
     ) {
@@ -430,7 +431,7 @@ private fun CenterPlayHub(
             Icon(
                 MiDjIcons.PlayMinimal,
                 null,
-                tint = if (count > 0) Accent else MaterialTheme.colorScheme.onSurfaceVariant,
+                tint = if (count > 0) accent else MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.size(28.dp),
             )
             Spacer(Modifier.height(4.dp))
@@ -457,13 +458,15 @@ private fun InteractiveRadialWheel(
     onSelectSlice: (RadialSlice) -> Unit,
     onCenterPlay: () -> Unit,
 ) {
+    val accent = MaterialTheme.colorScheme.primary
+    val accent2 = MaterialTheme.colorScheme.secondary
     var highlighted by remember(slices) { mutableIntStateOf(-1) }
     var centerPressed by remember { mutableStateOf(false) }
 
     val sliceBg = MaterialTheme.colorScheme.surfaceContainerHigh
     val sliceSelectedBg = MaterialTheme.colorScheme.primaryContainer
     val sliceMoreBg = MaterialTheme.colorScheme.secondaryContainer
-    val dividerColor = Color(0xFF000000)
+    val dividerColor = MaterialTheme.colorScheme.background
 
     val labelPaint = remember {
         Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -472,9 +475,9 @@ private fun InteractiveRadialWheel(
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         }
     }
-    val subPaint = remember {
+    val subPaint = remember(accent) {
         Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = android.graphics.Color.parseColor("#20E0AE")
+            color = accent.toArgb()
             textAlign = Paint.Align.CENTER
         }
     }
@@ -565,7 +568,7 @@ private fun InteractiveRadialWheel(
                 )
                 // Borde sutil iluminado en el arco exterior
                 drawArc(
-                    color = if (isHl) Accent else Accent.copy(alpha = 0.28f),
+                    color = if (isHl) accent else accent.copy(alpha = 0.28f),
                     startAngle = startAngle + 0.8f,
                     sweepAngle = (sweep - 1.6f).coerceAtLeast(1f),
                     useCenter = false,
@@ -612,18 +615,18 @@ private fun InteractiveRadialWheel(
 
             // Recorte del núcleo central
             drawCircle(
-                color = Color(0xFF000000),
+                color = dividerColor,
                 radius = innerR + 3.dp.toPx(),
                 center = Offset(cx, cy),
             )
             drawCircle(
-                color = if (centerPressed) Accent.copy(alpha = 0.25f)
-                else Color(0xFF0D1117),
+                color = if (centerPressed) accent.copy(alpha = 0.25f)
+                else Color(0xFF0F1215),
                 radius = innerR,
                 center = Offset(cx, cy),
             )
             drawCircle(
-                brush = Brush.linearGradient(listOf(Accent, AccentCyan)),
+                brush = Brush.linearGradient(listOf(accent, accent2)),
                 radius = innerR,
                 center = Offset(cx, cy),
                 style = Stroke(width = if (centerPressed) 3.dp.toPx() else 1.8.dp.toPx()),
@@ -639,7 +642,7 @@ private fun InteractiveRadialWheel(
             Icon(
                 MiDjIcons.PlayMinimal,
                 null,
-                tint = if (centerCount > 0) Accent else MaterialTheme.colorScheme.onSurfaceVariant,
+                tint = if (centerCount > 0) accent else MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.size(26.dp),
             )
             Spacer(Modifier.height(2.dp))

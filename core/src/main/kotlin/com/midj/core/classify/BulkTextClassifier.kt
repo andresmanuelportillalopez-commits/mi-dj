@@ -106,6 +106,8 @@ data class BulkImportPreview(
     val artistRules: List<ResolvedArtistRule>,
     val trackExceptions: List<ResolvedTrackException>,
     val issues: List<BulkLineIssue>,
+    /** Todas las pistas que coincidieron con artistas o excepciones importadas (para desmarcar «Por revisar»). */
+    val matchedTrackIds: Set<Long> = emptySet(),
 ) {
     val hasApplicableChanges: Boolean
         get() = artistRules.isNotEmpty() || trackExceptions.isNotEmpty()
@@ -289,6 +291,12 @@ object BulkTextClassifier {
             }
         }
 
+        val allMatchedTrackIds = LinkedHashSet<Long>(affectedTrackIds)
+        for (aid in artistRulesById.keys) {
+            tracksByArtistId[aid].orEmpty().forEach { allMatchedTrackIds += it.trackId }
+        }
+        allMatchedTrackIds += trackExceptionsById.keys
+
         return BulkImportPreview(
             totalInputEntries = parsed.entries.size,
             matchedArtistCount = affectedArtistIds.size,
@@ -301,7 +309,21 @@ object BulkTextClassifier {
             },
             trackExceptions = effectiveExceptions,
             issues = issues,
+            matchedTrackIds = allMatchedTrackIds,
         )
+    }
+
+    /**
+     * Limpia la bandera «Por revisar» de una clasificación cuando la pista coincidió con la
+     * importación `.txt` y el usuario dejó activado «Marcar canciones importadas como revisadas».
+     */
+    fun applyReviewState(
+        classification: TrackClassification,
+        importedTrackIds: Set<Long>,
+        markAsReviewed: Boolean,
+    ): TrackClassification {
+        if (!markAsReviewed || classification.trackId !in importedTrackIds) return classification
+        return classification.copy(reviewReasons = emptySet())
     }
 
     private fun resolveTracksForException(

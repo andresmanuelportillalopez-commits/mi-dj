@@ -173,9 +173,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     val bulkImportRawText = MutableStateFlow("")
     val bulkImportOverwriteManual = MutableStateFlow(false)
+    val bulkImportMarkReviewed = MutableStateFlow(true)
     val bulkImportPreview = MutableStateFlow<BulkImportPreview?>(null)
     val bulkImportBusy = MutableStateFlow(false)
     val bulkImportMessage = MutableStateFlow<String?>(null)
+
+    val lyricsCacheCount: StateFlow<Int> = midj.db.lyrics().count()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, 0)
 
     val offlineReevalBusy = MutableStateFlow(false)
     val offlineReevalMessage = MutableStateFlow<String?>(null)
@@ -596,6 +600,43 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch { midj.settings.setAdvancedFiltersDefault(enabled) }
     }
 
+    // ---------- v1.3: Pulsar AccentTheme, AMOLED, Notificaciones Media3 y Karaoke ----------
+    fun setAccentMode(mode: com.midj.core.theme.AccentMode) {
+        viewModelScope.launch { midj.settings.setAccentMode(mode) }
+    }
+
+    fun setAmoledPureBlack(enabled: Boolean) {
+        viewModelScope.launch { midj.settings.setAmoledPureBlack(enabled) }
+    }
+
+    fun setNotificationExtraControls(enabled: Boolean) {
+        viewModelScope.launch { midj.settings.setNotificationExtraControls(enabled) }
+    }
+
+    fun setKaraokeDefaultMode(mode: com.midj.app.data.KaraokeDefaultMode) {
+        viewModelScope.launch { midj.settings.setKaraokeDefaultMode(mode) }
+    }
+
+    fun setKaraokeKeepScreenOn(enabled: Boolean) {
+        viewModelScope.launch { midj.settings.setKaraokeKeepScreenOn(enabled) }
+    }
+
+    fun setKaraokeMicSensitivity(percent: Int) {
+        viewModelScope.launch { midj.settings.setKaraokeMicSensitivity(percent) }
+    }
+
+    fun clearAllLyricsCache() {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { midj.db.lyrics().clearAll() }
+            lyricsUi.value = LyricsUiState()
+            _events.tryEmit(UndoMessage("Caché de letras limpiada."))
+        }
+    }
+
+    fun setBulkImportMarkReviewed(enabled: Boolean) {
+        bulkImportMarkReviewed.value = enabled
+    }
+
     private fun updateChips(fn: (DjFilter) -> DjFilter) {
         djChips.value = fn(djChips.value)
     }
@@ -803,14 +844,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (!preview.hasApplicableChanges || bulkImportBusy.value) return
         bulkImportBusy.value = true
         val overwrite = bulkImportOverwriteManual.value
+        val markReviewed = bulkImportMarkReviewed.value
         viewModelScope.launch {
             val res = withContext(Dispatchers.IO) {
-                midj.classifier.applyBulkTextImport(preview, overwrite, midj.runLog)
+                midj.classifier.applyBulkTextImport(preview, overwrite, markReviewed, midj.runLog)
             }
             bulkImportBusy.value = false
             bulkImportPreview.value = null
+            val reviewedNote = if (markReviewed) " · Marcadas como revisadas." else "."
             val msg = "Clasificación aplicada [Manual]: ${res.artistsUpdated} artistas y ${res.tracksUpdated} canciones" +
-                if (res.exceptionsApplied > 0) " (${res.exceptionsApplied} excepciones por pista)." else "."
+                (if (res.exceptionsApplied > 0) " (${res.exceptionsApplied} excepciones por pista)" else "") +
+                reviewedNote
             bulkImportMessage.value = msg
             _events.tryEmit(UndoMessage(msg))
         }
@@ -1045,6 +1089,24 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 )
                 _events.tryEmit(UndoMessage("Letra eliminada de la caché."))
             }
+        }
+    }
+
+    /** Ajusta la sincronía fina (`-500 ms` / `+500 ms`) y la guarda automáticamente por canción en Room. */
+    fun adjustLyricsOffset(trackId: Long, deltaMs: Long) {
+        val ready = lyricsUi.value.resolution as? com.midj.app.lyrics.LyricsResolution.Ready ?: return
+        if (lyricsUi.value.trackId != trackId) return
+        val next = (ready.offsetMs + deltaMs).coerceIn(-30_000L, 30_000L)
+        setLyricsOffset(trackId, next)
+    }
+
+    fun setLyricsOffset(trackId: Long, newOffsetMs: Long) {
+        val ready = lyricsUi.value.resolution as? com.midj.app.lyrics.LyricsResolution.Ready ?: return
+        if (lyricsUi.value.trackId != trackId) return
+        val clamped = newOffsetMs.coerceIn(-30_000L, 30_000L)
+        lyricsUi.value = lyricsUi.value.copy(resolution = ready.copy(offsetMs = clamped))
+        viewModelScope.launch(Dispatchers.IO) {
+            midj.lyrics.updateOffset(trackId, clamped)
         }
     }
 

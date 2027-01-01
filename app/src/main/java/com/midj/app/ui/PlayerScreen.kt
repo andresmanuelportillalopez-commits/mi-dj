@@ -99,17 +99,8 @@ fun PlayerScreen(
         }
     }
 
-    // Extraer color ambiental suave solo si el usuario eligió «Resplandor ambiental».
-    val defaultGlow = MaterialTheme.colorScheme.primary
-    var ambientColor by remember { mutableStateOf(defaultGlow) }
-    LaunchedEffect(state.artworkUri, appearance.coverStyle) {
-        val artUri = state.artworkUri
-        if (appearance.coverStyle == CoverStyle.AMBIENT_GLOW && artUri != null) {
-            ambientColor = extractAmbientColor(context, artUri) ?: defaultGlow
-        } else {
-            ambientColor = defaultGlow
-        }
-    }
+    // El motor unificado PulsarTheme ya extrae y anima el color de acento con garantía de contraste HSL.
+    val ambientColor = MaterialTheme.colorScheme.primary
 
     Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         // Fondo de resplandor ambiental sutil detrás del álbum si está seleccionado

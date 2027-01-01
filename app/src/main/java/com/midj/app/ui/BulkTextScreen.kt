@@ -142,7 +142,7 @@ fun BulkExportScreen(
                     onClick = {
                         if (text.isNotBlank()) {
                             val cm = context.getSystemService(ClipboardManager::class.java)
-                            cm.setPrimaryClip(ClipData.newPlainText("Mi DJ — Lista de artistas", text))
+                            cm.setPrimaryClip(ClipData.newPlainText("Pulsar — Lista de artistas", text))
                             copiedNotice = true
                         }
                     },
@@ -189,6 +189,7 @@ fun BulkImportScreen(
     val context = LocalContext.current
     val rawText by vm.bulkImportRawText.collectAsState()
     val overwriteManual by vm.bulkImportOverwriteManual.collectAsState()
+    val markReviewed by vm.bulkImportMarkReviewed.collectAsState()
     val preview by vm.bulkImportPreview.collectAsState()
     val busy by vm.bulkImportBusy.collectAsState()
     val message by vm.bulkImportMessage.collectAsState()
@@ -272,6 +273,30 @@ fun BulkImportScreen(
                 textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
                 modifier = Modifier.fillMaxWidth(),
             )
+
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .clickable { vm.setBulkImportMarkReviewed(!markReviewed) }
+                    .padding(vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Checkbox(
+                    checked = markReviewed,
+                    onCheckedChange = vm::setBulkImportMarkReviewed,
+                )
+                Column(Modifier.padding(start = 6.dp)) {
+                    Text(
+                        "Marcar canciones importadas como revisadas",
+                        style = MaterialTheme.typography.bodyLarge,
+                    )
+                    Text(
+                        "Quita la etiqueta «Por revisar» para evitar sobrescrituras futuras",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
 
             Row(
                 Modifier

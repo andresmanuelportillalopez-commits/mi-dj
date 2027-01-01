@@ -13,10 +13,17 @@ enum class LyricsSource(val labelEs: String) {
     }
 }
 
+/** Marca de tiempo opcional por palabra o sílaba en formato LRC mejorado (`<mm:ss.xx>`). */
+data class LrcWord(
+    val timeMs: Long,
+    val text: String,
+)
+
 /** Una línea de letra sincronizada con marca temporal en milisegundos. */
 data class LrcLine(
     val timeMs: Long,
     val text: String,
+    val words: List<LrcWord> = emptyList(),
 )
 
 /** Resultado listo para renderizar en modo Karaoke (.lrc) o texto plano. */

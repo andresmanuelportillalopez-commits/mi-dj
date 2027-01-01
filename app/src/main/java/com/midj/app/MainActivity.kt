@@ -74,7 +74,10 @@ import com.midj.app.ui.SettingsScreen
 import com.midj.app.ui.TrackClassifyScreen
 import com.midj.app.ui.TrackListDetailScreen
 import com.midj.app.ui.appStringsFor
-import com.midj.app.ui.theme.MiDjTheme
+import com.midj.app.ui.theme.ArtworkAccentExtractor
+import com.midj.app.ui.theme.PulsarTheme
+import com.midj.core.theme.AccentColorMath
+import com.midj.core.theme.AccentMode
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
@@ -93,10 +96,30 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun MiDjRoot(vm: MainViewModel = viewModel()) {
     val appearance by vm.appearance.collectAsState()
+    val playerState by vm.player.state.collectAsState()
+    val context = androidx.compose.ui.platform.LocalContext.current
     val strings = remember(appearance.language) { appStringsFor(appearance.language) }
 
+    var artworkRawArgb by remember { mutableStateOf<Int?>(null) }
+    LaunchedEffect(playerState.artworkUri, appearance.accentMode) {
+        val uri = playerState.artworkUri
+        artworkRawArgb = if (appearance.accentMode == AccentMode.DYNAMIC && uri != null) {
+            ArtworkAccentExtractor.extractVibrantArgb(context, uri)
+        } else {
+            null
+        }
+    }
+
+    val resolvedAccentArgb = remember(appearance.accentMode, artworkRawArgb) {
+        AccentColorMath.resolveAccentArgb(appearance.accentMode, artworkRawArgb)
+    }
+
     CompositionLocalProvider(LocalAppStrings provides strings) {
-        MiDjTheme(fontScale = appearance.fontScale) {
+        PulsarTheme(
+            accentArgb = resolvedAccentArgb,
+            amoledPureBlack = appearance.amoledPureBlack,
+            fontScale = appearance.fontScale,
+        ) {
             MiDjContent(vm = vm)
         }
     }
@@ -336,7 +359,7 @@ private fun MiDjContent(vm: MainViewModel) {
                 SettingsScreen(
                     vm = vm,
                     onPickFolder = { pickFolder.launch(null) },
-                    onExportCorrections = { exportCorrections.launch("midj-correcciones.json") },
+                    onExportCorrections = { exportCorrections.launch("pulsar-correcciones.json") },
                     onImportCorrections = { importCorrections.launch(arrayOf("application/json", "*/*")) },
                     onOpenBulkExport = { nav.navigate("bulk_export") },
                     onOpenBulkImport = { nav.navigate("bulk_import") },
@@ -348,7 +371,7 @@ private fun MiDjContent(vm: MainViewModel) {
             composable("bulk_export") {
                 BulkExportScreen(
                     vm = vm,
-                    onSaveTxt = { saveBulkExportTxt.launch("midj-artistas-ia.txt") },
+                    onSaveTxt = { saveBulkExportTxt.launch("pulsar-artistas-ia.txt") },
                     onBack = { nav.popBackStack() },
                 )
             }

@@ -42,7 +42,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
-import com.midj.app.ui.theme.Accent
 import com.midj.core.filter.FacetItem
 import com.midj.core.filter.SortDirection
 import com.midj.core.filter.TrackSortConfig
@@ -269,7 +268,7 @@ fun SortGroupBottomSheet(
                             Icon(
                                 Icons.Filled.Check,
                                 null,
-                                tint = Accent,
+                                tint = MaterialTheme.colorScheme.primary,
                                 modifier = Modifier.size(22.dp),
                             )
                         }
@@ -322,7 +321,7 @@ private fun DirectionSegmentButton(
         else MaterialTheme.colorScheme.surfaceContainerHigh,
         border = BorderStroke(
             1.dp,
-            if (selected) Accent else MaterialTheme.colorScheme.outlineVariant,
+            if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
         ),
         modifier = modifier,
     ) {

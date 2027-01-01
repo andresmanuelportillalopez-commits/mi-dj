@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Mi DJ</string>
-    <string name="nav_dj">Mi DJ</string>
+    <string name="app_name">Pulsar</string>
+    <string name="nav_dj">Pulsar</string>
     <string name="nav_library">Biblioteca</string>
     <string name="nav_review">Por revisar</string>
     <string name="nav_settings">Ajustes</string>

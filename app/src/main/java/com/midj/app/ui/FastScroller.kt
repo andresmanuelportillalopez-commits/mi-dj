@@ -41,8 +41,6 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
-import com.midj.app.ui.theme.Accent
-import com.midj.app.ui.theme.AccentCyan
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
@@ -65,6 +63,8 @@ fun BoxScope.SmartFastScroller(
 ) {
     if (itemCount < minItemsToShow) return
 
+    val accent = MaterialTheme.colorScheme.primary
+    val accent2 = MaterialTheme.colorScheme.secondary
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
 
@@ -143,7 +143,7 @@ fun BoxScope.SmartFastScroller(
             color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.96f),
             border = BorderStroke(
                 1.4.dp,
-                Brush.linearGradient(listOf(Accent, AccentCyan)),
+                Brush.linearGradient(listOf(accent, accent2)),
             ),
             shadowElevation = 10.dp,
             modifier = Modifier
@@ -161,7 +161,7 @@ fun BoxScope.SmartFastScroller(
                 Text(
                     text = currentBubbleLabel,
                     style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                    color = Accent,
+                    color = accent,
                     maxLines = 1,
                 )
             }
@@ -223,8 +223,8 @@ fun BoxScope.SmartFastScroller(
                 .alpha(barAlpha)
                 .clip(RoundedCornerShape(percent = 50))
                 .background(
-                    if (isDragging) Brush.verticalGradient(listOf(Accent, AccentCyan))
-                    else Brush.verticalGradient(listOf(Accent.copy(alpha = 0.85f), Accent.copy(alpha = 0.65f)))
+                    if (isDragging) Brush.verticalGradient(listOf(accent, accent2))
+                    else Brush.verticalGradient(listOf(accent.copy(alpha = 0.85f), accent.copy(alpha = 0.65f)))
                 ),
         )
     }

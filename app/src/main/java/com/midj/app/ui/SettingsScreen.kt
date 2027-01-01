@@ -4,15 +4,26 @@ import android.content.Intent
 import android.net.Uri
 import android.os.PowerManager
 import android.provider.Settings
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ListAlt
@@ -20,40 +31,68 @@ import androidx.compose.material.icons.automirrored.filled.Rule
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.Block
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Download
-import androidx.compose.material.icons.filled.Equalizer
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.LibraryMusic
+import androidx.compose.material.icons.filled.NotificationsActive
+import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Upload
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.midj.app.data.AppFontScale
 import com.midj.app.data.AppLanguage
 import com.midj.app.data.CoverStyle
+import com.midj.app.data.KaraokeDefaultMode
+import com.midj.core.theme.AccentMode
+import kotlin.math.roundToInt
 
+/**
+ * Pantalla de Ajustes reorganizada en 4 bloques claros (Pulsar v1.3):
+ *  1. Apariencia y Tema
+ *  2. Reproducción y Notificaciones
+ *  3. Karaoke y Letras
+ *  4. Biblioteca y Clasificación
+ */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
@@ -75,6 +114,7 @@ fun SettingsScreen(
     val count by vm.trackCount.collectAsState()
     val classifiedCount by vm.classifiedCount.collectAsState()
     val reviewCount by vm.reviewCount.collectAsState()
+    val lyricsCacheCount by vm.lyricsCacheCount.collectAsState()
     val ai by vm.aiSettings.collectAsState()
     val appearance by vm.appearance.collectAsState()
     val dspState by vm.equalizer.state.collectAsState()
@@ -85,6 +125,8 @@ fun SettingsScreen(
     var apiKeyDraft by remember { mutableStateOf("") }
     var modelDraft by remember(ai.model) { mutableStateOf(ai.model) }
     var mbContactDraft by remember(ai.mbContact) { mutableStateOf(ai.mbContact) }
+    var showAdvancedClassification by rememberSaveable { mutableStateOf(false) }
+    var showClearLyricsDialog by remember { mutableStateOf(false) }
 
     val pm = context.getSystemService(PowerManager::class.java)
     val ignoringBattery = pm.isIgnoringBatteryOptimizations(context.packageName)
@@ -92,36 +134,50 @@ fun SettingsScreen(
     Column(Modifier.fillMaxSize()) {
         TopAppBar(title = { Text(s.settingsTitle) })
         Column(
-            Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+            Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            // ---------- v1.1: Audio y DSP ----------
-            SectionCard(s.audioSection) {
-                val dspCfg = dspState.config
-                val presetName = if (s.isEnglish) dspCfg.preset.labelEn else dspCfg.preset.labelEs
+            // ================================================================
+            // 1. APARIENCIA Y TEMA
+            // ================================================================
+            PulsarSettingsBlock(
+                title = "Apariencia y Tema",
+                subtitle = "Color de acento unificado, negro puro AMOLED y tipografía",
+                icon = Icons.Filled.Palette,
+            ) {
+                Text("Color de acento", style = MaterialTheme.typography.bodyLarge)
                 Text(
-                    if (dspCfg.enabled) {
-                        if (s.isEnglish) "DSP active · Preset: $presetName · Limiter: ${if (dspCfg.limiterEnabled) "ON" else "OFF"}"
-                        else "DSP activo · Perfil: $presetName · Limitador: ${if (dspCfg.limiterEnabled) "ON" else "OFF"}"
-                    } else {
-                        if (s.isEnglish) "DSP bypassed (original audio). Tap below to tune 15-band EQ, Bass, Treble and Limiter."
-                        else "DSP en bypass (audio original). Toca abajo para ajustar 15 bandas, Graves, Agudos y Limitador."
-                    },
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = if (dspCfg.enabled) MaterialTheme.colorScheme.primary
-                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                    "En modo Dinámico se adapta suavemente a cada carátula con contraste garantizado.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                BigButton(
-                    s.openEqDsp,
-                    MiDjIcons.DspSliders,
-                    onClick = onOpenEq,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    AccentMode.entries.forEach { mode ->
+                        AccentOptionChip(
+                            mode = mode,
+                            selected = appearance.accentMode == mode,
+                            onClick = { vm.setAccentMode(mode) },
+                        )
+                    }
+                }
 
-            // ---------- v1.1: Apariencia, Idioma y Modo avanzado ----------
-            SectionCard(s.appearanceSection) {
-                // Estilo de carátula
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                SettingsSwitchRow(
+                    title = "Negro Puro AMOLED",
+                    subtitle = "Fondo #000000 real para pantallas OLED con máximo ahorro y contraste.",
+                    checked = appearance.amoledPureBlack,
+                    onCheckedChange = vm::setAmoledPureBlack,
+                )
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
                 Text(s.coverStyleTitle, style = MaterialTheme.typography.bodyLarge)
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -144,7 +200,6 @@ fun SettingsScreen(
                     )
                 }
 
-                // Tamaño de letra
                 Text(s.fontSizeTitle, style = MaterialTheme.typography.bodyLarge)
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -167,7 +222,6 @@ fun SettingsScreen(
                     )
                 }
 
-                // Idioma de la interfaz (ES / EN)
                 Text(s.appLanguageTitle, style = MaterialTheme.typography.bodyLarge)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     FilterChip(
@@ -182,118 +236,236 @@ fun SettingsScreen(
                     )
                 }
 
-                // Visualizador de barras
-                Row(
-                    Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Column(Modifier.weight(1f).padding(end = 10.dp)) {
-                        Text(s.visualizerSettingTitle, style = MaterialTheme.typography.bodyLarge)
-                        Text(
-                            s.visualizerSettingDesc,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    Switch(
-                        checked = appearance.visualizerEnabled,
-                        onCheckedChange = vm::setVisualizerEnabled,
-                    )
-                }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
-                // Modo avanzado de filtros
-                Row(
-                    Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Column(Modifier.weight(1f).padding(end = 10.dp)) {
-                        Text(s.advancedFiltersTitle, style = MaterialTheme.typography.bodyLarge)
-                        Text(
-                            s.advancedFiltersDesc,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    Switch(
-                        checked = appearance.advancedFiltersDefault,
-                        onCheckedChange = vm::setAdvancedFiltersDefault,
-                    )
-                }
+                SettingsSwitchRow(
+                    title = s.visualizerSettingTitle,
+                    subtitle = s.visualizerSettingDesc,
+                    checked = appearance.visualizerEnabled,
+                    onCheckedChange = vm::setVisualizerEnabled,
+                )
+
+                SettingsSwitchRow(
+                    title = s.advancedFiltersTitle,
+                    subtitle = s.advancedFiltersDesc,
+                    checked = appearance.advancedFiltersDefault,
+                    onCheckedChange = vm::setAdvancedFiltersDefault,
+                )
             }
 
-            SectionCard(s.folderSection) {
-                Text(
-                    if (folder == null) "Ninguna carpeta elegida."
-                    else "Carpeta vinculada: " + Uri.decode(folder).substringAfterLast(':'),
-                    style = MaterialTheme.typography.bodyLarge,
+            // ================================================================
+            // 2. REPRODUCCIÓN Y NOTIFICACIONES
+            // ================================================================
+            PulsarSettingsBlock(
+                title = "Reproducción y Notificaciones",
+                subtitle = "Controles multimedia Media3, motor DSP de 15 bandas y segundo plano",
+                icon = Icons.Filled.NotificationsActive,
+            ) {
+                SettingsSwitchRow(
+                    title = "Controles extra en notificación",
+                    subtitle = "Muestra los botones Aleatorio y Repetir junto a Anterior, Pausa y Siguiente.",
+                    checked = appearance.notificationExtraControls,
+                    onCheckedChange = vm::setNotificationExtraControls,
                 )
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                val dspCfg = dspState.config
+                val presetName = if (s.isEnglish) dspCfg.preset.labelEn else dspCfg.preset.labelEs
                 Text(
-                    "Canciones en la biblioteca: $count. Tus archivos nunca se borran, mueven ni modifican.",
+                    if (dspCfg.enabled) {
+                        "DSP 32-bit Float activo · Perfil: $presetName · Limitador: ${if (dspCfg.limiterEnabled) "ON" else "OFF"}"
+                    } else {
+                        "DSP en bypass (audio original). Ajusta 15 bandas, Graves, Agudos y Limitador."
+                    },
                     style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = if (dspCfg.enabled) MaterialTheme.colorScheme.primary
+                    else MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                if (scan.message != null) {
-                    Text(scan.message!!, style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.primary)
-                }
-                BigButton("Elegir o cambiar carpeta", Icons.Filled.FolderOpen, onClick = onPickFolder,
-                    modifier = Modifier.fillMaxWidth())
-                if (folder != null) {
+                BigButton(
+                    s.openEqDsp,
+                    MiDjIcons.DspSliders,
+                    onClick = onOpenEq,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                Text(
+                    if (ignoringBattery) "Segundo plano óptimo: batería sin restricciones activada."
+                    else "Para evitar cortes con la pantalla apagada en HyperOS, pon la batería de Pulsar en «Sin restricciones».",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (ignoringBattery) MaterialTheme.colorScheme.primary
+                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (!ignoringBattery) {
                     BigButton(
-                        if (scan.running) "Escaneando (${scan.done}/${scan.total})…" else "Volver a escanear",
-                        Icons.Filled.Refresh,
-                        onClick = { if (!scan.running) vm.rescan() },
+                        "Configurar batería sin restricciones",
+                        Icons.Filled.BatteryChargingFull,
+                        onClick = {
+                            val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
+                                .setData(Uri.parse("package:${context.packageName}"))
+                            runCatching { context.startActivity(intent) }.onFailure {
+                                context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                            }
+                        },
                         modifier = Modifier.fillMaxWidth(),
                         tonal = true,
                     )
                 }
             }
 
-            SectionCard(s.bulkSection) {
+            // ================================================================
+            // 3. KARAOKE Y LETRAS
+            // ================================================================
+            PulsarSettingsBlock(
+                title = "Karaoke y Letras",
+                subtitle = "Comportamiento al abrir letras, pantalla activa y caché local",
+                icon = MiDjIcons.Lyrics,
+            ) {
+                Text("Modo predeterminado", style = MaterialTheme.typography.bodyLarge)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    KaraokeDefaultMode.entries.forEach { kMode ->
+                        FilterChip(
+                            selected = appearance.karaokeDefaultMode == kMode,
+                            onClick = { vm.setKaraokeDefaultMode(kMode) },
+                            label = { Text(kMode.labelEs) },
+                        )
+                    }
+                }
+
+                SettingsSwitchRow(
+                    title = "Mantener pantalla encendida al cantar",
+                    subtitle = "Evita que el teléfono se bloquee mientras sigues la letra en Karaoke.",
+                    checked = appearance.karaokeKeepScreenOn,
+                    onCheckedChange = vm::setKaraokeKeepScreenOn,
+                )
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("Sensibilidad inicial del micrófono", style = MaterialTheme.typography.bodyLarge)
+                        Text(
+                            "${appearance.karaokeMicSensitivity} %",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                    Text(
+                        "Nivel base de ganancia del micrófono al activar el modo Estudio.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Slider(
+                        value = appearance.karaokeMicSensitivity.toFloat(),
+                        onValueChange = { vm.setKaraokeMicSensitivity(it.roundToInt()) },
+                        valueRange = 0f..100f,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
                 Text(
-                    "Exporta una lista compacta de artistas (todos o solo incompletos) para clasificar de golpe y pégala aquí con vista previa antes de guardar.",
-                    style = MaterialTheme.typography.bodyMedium,
+                    if (lyricsCacheCount == 0) "No hay letras guardadas en caché local."
+                    else "Letras guardadas en caché local: $lyricsCacheCount (disponibles sin internet).",
+                    style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 BigButton(
-                    s.exportForAi,
-                    Icons.AutoMirrored.Filled.ListAlt,
-                    onClick = onOpenBulkExport,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                BigButton(
-                    s.pasteAndImport,
-                    Icons.Filled.ContentPaste,
-                    onClick = onOpenBulkImport,
+                    "Limpiar caché de letras ($lyricsCacheCount)",
+                    Icons.Filled.DeleteSweep,
+                    onClick = { if (lyricsCacheCount > 0) showClearLyricsDialog = true },
                     modifier = Modifier.fillMaxWidth(),
                     tonal = true,
                 )
             }
 
-            SectionCard(s.autoClassifySection) {
+            // ================================================================
+            // 4. BIBLIOTECA Y CLASIFICACIÓN
+            // ================================================================
+            PulsarSettingsBlock(
+                title = "Biblioteca y Clasificación",
+                subtitle = "Carpetas de solo lectura, importación .txt y clasificación inteligente",
+                icon = Icons.Filled.LibraryMusic,
+            ) {
                 Text(
-                    "Clasificadas: $classifiedCount de $count · Por revisar: $reviewCount",
+                    if (folder == null) "Ninguna carpeta elegida."
+                    else "Carpeta vinculada: " + Uri.decode(folder).substringAfterLast(':'),
                     style = MaterialTheme.typography.bodyLarge,
                 )
                 Text(
-                    "Cascada gratuita sin clave API: MusicBrainz → Deezer → iTunes → Wikidata (1 vez por artista) + reglas locales. Gemini es opcional y está desactivado por defecto.",
-                    style = MaterialTheme.typography.bodyMedium,
+                    "Canciones: $count · Clasificadas: $classifiedCount · Por revisar: $reviewCount. Pulsar nunca modifica ni borra tus archivos.",
+                    style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                if (scan.message != null) {
+                    Text(
+                        scan.message!!,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    BigButton(
+                        "Carpeta",
+                        Icons.Filled.FolderOpen,
+                        onClick = onPickFolder,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (folder != null) {
+                        BigButton(
+                            if (scan.running) "${scan.done}/${scan.total}…" else "Reescanear",
+                            Icons.Filled.Refresh,
+                            onClick = { if (!scan.running) vm.rescan() },
+                            modifier = Modifier.weight(1f),
+                            tonal = true,
+                        )
+                    }
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                Text("Clasificación en texto plano (.txt)", style = MaterialTheme.typography.bodyLarge)
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    BigButton(
+                        "Exportar .txt",
+                        Icons.AutoMirrored.Filled.ListAlt,
+                        onClick = onOpenBulkExport,
+                        modifier = Modifier.weight(1f),
+                        tonal = true,
+                    )
+                    BigButton(
+                        "Importar .txt",
+                        Icons.Filled.ContentPaste,
+                        onClick = onOpenBulkImport,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
                 if (classify.running) {
                     ClassifyProgressCard(classify, onCancel = vm::cancelClassification)
                 } else {
                     if (classify.message != null) {
-                        Text(classify.message!!, style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.primary)
+                        Text(
+                            classify.message!!,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
                     }
                     BigButton(
                         s.classifyNowFree,
                         Icons.Filled.AutoAwesome,
                         onClick = { vm.startClassification(useNetwork = true) },
                         modifier = Modifier.fillMaxWidth(),
+                        tonal = true,
                     )
                     BigButton(
                         if (reevalBusy) s.reevalOfflineRunning else s.reevalOffline,
@@ -305,165 +477,331 @@ fun SettingsScreen(
                     if (reevalMsg != null) {
                         Text(
                             reevalMsg!!,
-                            style = MaterialTheme.typography.bodyMedium,
+                            style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.primary,
                         )
                     }
                 }
-                OutlinedTextField(
-                    value = mbContactDraft,
-                    onValueChange = { mbContactDraft = it },
-                    label = { Text("Contacto User-Agent de MusicBrainz") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                if (mbContactDraft.trim() != ai.mbContact) {
+
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     BigButton(
-                        "Guardar contacto MusicBrainz",
-                        Icons.Filled.Save,
-                        onClick = { vm.saveMbContact(mbContactDraft) },
-                        modifier = Modifier.fillMaxWidth(),
+                        "Exclusiones",
+                        Icons.Filled.Block,
+                        onClick = onOpenExclusions,
+                        modifier = Modifier.weight(1f),
+                        tonal = true,
+                    )
+                    BigButton(
+                        "Registro",
+                        Icons.Filled.Description,
+                        onClick = onOpenRunLog,
+                        modifier = Modifier.weight(1f),
                         tonal = true,
                     )
                 }
-                BigButton(
-                    s.runLogButton,
-                    Icons.Filled.Description,
-                    onClick = onOpenRunLog,
-                    modifier = Modifier.fillMaxWidth(),
-                    tonal = true,
-                )
-                BigButton(
-                    s.exclusionsButton,
-                    Icons.Filled.Block,
-                    onClick = onOpenExclusions,
-                    modifier = Modifier.fillMaxWidth(),
-                    tonal = true,
-                )
-            }
 
-            SectionCard(s.aiSection) {
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                Text("Respaldo completo de correcciones (.json)", style = MaterialTheme.typography.bodyLarge)
+                if (backupMsg != null) {
+                    Text(
+                        backupMsg!!,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    BigButton(
+                        s.exportBtn,
+                        Icons.Filled.Upload,
+                        onClick = onExportCorrections,
+                        modifier = Modifier.weight(1f),
+                        tonal = true,
+                    )
+                    BigButton(
+                        s.importBtn,
+                        Icons.Filled.Download,
+                        onClick = onImportCorrections,
+                        modifier = Modifier.weight(1f),
+                        tonal = true,
+                    )
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                // Sección plegable para MusicBrainz User-Agent e IA opcional (Gemini)
                 Row(
-                    Modifier.fillMaxWidth(),
+                    Modifier
+                        .fillMaxWidth()
+                        .clickable { showAdvancedClassification = !showAdvancedClassification }
+                        .padding(vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Column(Modifier.weight(1f)) {
-                        Text("Usar IA en canciones difíciles", style = MaterialTheme.typography.bodyLarge)
                         Text(
-                            "Requiere clave guardada e internet. Sin ella, la app funciona completa por reglas.",
-                            style = MaterialTheme.typography.bodyMedium,
+                            "Opciones avanzadas (MusicBrainz y Gemini opcional)",
+                            style = MaterialTheme.typography.bodyLarge,
+                        )
+                        Text(
+                            if (ai.enabled) "Gemini activo · Modelo: ${ai.model}"
+                            else "Gemini desactivado (la app funciona 100 % sin clave API)",
+                            style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                    Switch(checked = ai.enabled, onCheckedChange = vm::setAiEnabled)
+                    Icon(
+                        if (showAdvancedClassification) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                        null,
+                        tint = MaterialTheme.colorScheme.primary,
+                    )
                 }
 
-                Text(
-                    if (ai.hasApiKey) "Clave API guardada y cifrada (Android Keystore)."
-                    else "No hay clave API guardada.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = if (ai.hasApiKey) MaterialTheme.colorScheme.primary
-                    else MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-
-                OutlinedTextField(
-                    value = apiKeyDraft,
-                    onValueChange = { apiKeyDraft = it },
-                    label = { Text(if (ai.hasApiKey) "Reemplazar clave API de Gemini" else "Clave API de Gemini") },
-                    visualTransformation = PasswordVisualTransformation(),
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    BigButton(
-                        "Guardar clave",
-                        Icons.Filled.Key,
-                        onClick = {
-                            if (apiKeyDraft.isNotBlank()) {
-                                vm.saveGeminiApiKey(apiKeyDraft)
-                                apiKeyDraft = ""
-                            }
-                        },
-                        modifier = Modifier.weight(1f),
+                if (showAdvancedClassification) {
+                    OutlinedTextField(
+                        value = mbContactDraft,
+                        onValueChange = { mbContactDraft = it },
+                        label = { Text("Contacto User-Agent de MusicBrainz") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
                     )
-                    if (ai.hasApiKey) {
+                    if (mbContactDraft.trim() != ai.mbContact) {
                         BigButton(
-                            "Borrar",
-                            Icons.Filled.Delete,
-                            onClick = vm::clearGeminiApiKey,
-                            modifier = Modifier.weight(0.65f),
+                            "Guardar contacto MusicBrainz",
+                            Icons.Filled.Save,
+                            onClick = { vm.saveMbContact(mbContactDraft) },
+                            modifier = Modifier.fillMaxWidth(),
+                            tonal = true,
+                        )
+                    }
+
+                    SettingsSwitchRow(
+                        title = "Usar IA en canciones difíciles",
+                        subtitle = "Requiere clave guardada e internet. Sin ella todo funciona con reglas y cascada gratuita.",
+                        checked = ai.enabled,
+                        onCheckedChange = vm::setAiEnabled,
+                    )
+
+                    Text(
+                        if (ai.hasApiKey) "Clave API guardada y cifrada (Android Keystore)."
+                        else "No hay clave API guardada.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (ai.hasApiKey) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+
+                    OutlinedTextField(
+                        value = apiKeyDraft,
+                        onValueChange = { apiKeyDraft = it },
+                        label = { Text(if (ai.hasApiKey) "Reemplazar clave API de Gemini" else "Clave API de Gemini") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        BigButton(
+                            "Guardar clave",
+                            Icons.Filled.Key,
+                            onClick = {
+                                if (apiKeyDraft.isNotBlank()) {
+                                    vm.saveGeminiApiKey(apiKeyDraft)
+                                    apiKeyDraft = ""
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (ai.hasApiKey) {
+                            BigButton(
+                                "Borrar",
+                                Icons.Filled.Delete,
+                                onClick = vm::clearGeminiApiKey,
+                                modifier = Modifier.weight(0.65f),
+                                tonal = true,
+                            )
+                        }
+                    }
+
+                    OutlinedTextField(
+                        value = modelDraft,
+                        onValueChange = { modelDraft = it },
+                        label = { Text("Modelo de Gemini") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    if (modelDraft.trim() != ai.model) {
+                        BigButton(
+                            "Guardar modelo",
+                            Icons.Filled.Save,
+                            onClick = { vm.saveGeminiModel(modelDraft) },
+                            modifier = Modifier.fillMaxWidth(),
                             tonal = true,
                         )
                     }
                 }
+            }
 
-                OutlinedTextField(
-                    value = modelDraft,
-                    onValueChange = { modelDraft = it },
-                    label = { Text("Modelo de Gemini") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
+            Spacer(Modifier.height(12.dp))
+        }
+    }
+
+    if (showClearLyricsDialog) {
+        AlertDialog(
+            onDismissRequest = { showClearLyricsDialog = false },
+            title = { Text("¿Limpiar caché de letras?") },
+            text = {
+                Text(
+                    "Se eliminarán las $lyricsCacheCount letras guardadas en caché local. No afecta tus archivos .lrc ni tus canciones.",
+                    style = MaterialTheme.typography.bodyMedium,
                 )
-                if (modelDraft.trim() != ai.model) {
-                    BigButton(
-                        "Guardar modelo",
-                        Icons.Filled.Save,
-                        onClick = { vm.saveGeminiModel(modelDraft) },
-                        modifier = Modifier.fillMaxWidth(),
-                        tonal = true,
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        vm.clearAllLyricsCache()
+                        showClearLyricsDialog = false
+                    },
+                ) { Text("Limpiar") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearLyricsDialog = false }) { Text("Cancelar") }
+            },
+        )
+    }
+}
+
+@Composable
+private fun PulsarSettingsBlock(
+    title: String,
+    subtitle: String,
+    icon: ImageVector,
+    content: @Composable () -> Unit,
+) {
+    val accent = MaterialTheme.colorScheme.primary
+    Card(
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(accent.copy(alpha = 0.14f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(icon, null, tint = accent, modifier = Modifier.size(20.dp))
+                }
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        title,
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = accent,
+                    )
+                    Text(
+                        subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
             }
-
-            SectionCard(s.backupSection) {
-                Text(
-                    "Exporta o importa tus correcciones de géneros, subgéneros, país, idioma, década y estado de ánimo en JSON (nunca incluye tu clave API).",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                if (backupMsg != null) {
-                    Text(backupMsg!!, style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.primary)
-                }
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    BigButton(s.exportBtn, Icons.Filled.Upload, onClick = onExportCorrections,
-                        modifier = Modifier.weight(1f), tonal = true)
-                    BigButton(s.importBtn, Icons.Filled.Download, onClick = onImportCorrections,
-                        modifier = Modifier.weight(1f), tonal = true)
-                }
-            }
-
-            SectionCard(s.batterySection) {
-                Text(
-                    if (ignoringBattery) "Batería sin restricciones activada."
-                    else "Para que la música no se corte con la pantalla apagada, pon la batería de Mi DJ en «Sin restricciones».",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                if (!ignoringBattery) {
-                    BigButton("Abrir ajuste de batería", Icons.Filled.BatteryChargingFull, onClick = {
-                        val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
-                            .setData(Uri.parse("package:${context.packageName}"))
-                        runCatching { context.startActivity(intent) }.onFailure {
-                            context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
-                        }
-                    }, modifier = Modifier.fillMaxWidth(), tonal = true)
-                }
-            }
+            content()
         }
     }
 }
 
 @Composable
-private fun SectionCard(title: String, content: @Composable () -> Unit) {
-    Card(
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-        modifier = Modifier.fillMaxWidth(),
+private fun AccentOptionChip(
+    mode: AccentMode,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    val activeAccent = MaterialTheme.colorScheme.primary
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(22.dp),
+        color = if (selected) MaterialTheme.colorScheme.primaryContainer
+        else MaterialTheme.colorScheme.surfaceContainerHigh,
+        border = BorderStroke(
+            width = if (selected) 1.5.dp else 1.dp,
+            color = if (selected) activeAccent else MaterialTheme.colorScheme.outlineVariant,
+        ),
     ) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text(title, style = MaterialTheme.typography.titleMedium)
-            content()
+        Row(
+            Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(20.dp)
+                    .clip(CircleShape)
+                    .background(
+                        if (mode.fixedArgb != null) Brush.linearGradient(listOf(Color(mode.fixedArgb!!), Color(mode.fixedArgb!!)))
+                        else Brush.sweepGradient(
+                            listOf(
+                                Color(0xFF22E568),
+                                Color(0xFF00E5FF),
+                                Color(0xFFFF5A5F),
+                                Color(0xFFFFB300),
+                                Color(0xFF22E568),
+                            )
+                        )
+                    )
+                    .border(
+                        width = if (selected) 1.5.dp else 0.75.dp,
+                        color = Color.White.copy(alpha = if (selected) 0.9f else 0.35f),
+                        shape = CircleShape,
+                    ),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (selected) {
+                    Icon(
+                        Icons.Filled.Check,
+                        null,
+                        tint = Color.Black,
+                        modifier = Modifier.size(13.dp),
+                    )
+                }
+            }
+            Text(
+                mode.labelEs,
+                style = MaterialTheme.typography.labelMedium,
+                color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer
+                else MaterialTheme.colorScheme.onSurface,
+            )
         }
+    }
+}
+
+@Composable
+private fun SettingsSwitchRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clickable { onCheckedChange(!checked) }
+            .padding(vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Column(Modifier.weight(1f).padding(end = 12.dp)) {
+            Text(title, style = MaterialTheme.typography.bodyLarge)
+            Text(
+                subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
     }
 }

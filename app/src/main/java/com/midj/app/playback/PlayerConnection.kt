@@ -30,6 +30,7 @@ data class PlayerUiState(
     val currentIndex: Int = -1,
     val shuffle: Boolean = false,
     val repeatMode: Int = Player.REPEAT_MODE_OFF,
+    val musicVolume: Float = 1f,
     val queue: List<QueueEntry> = emptyList(),
 )
 
@@ -95,6 +96,7 @@ class PlayerConnection(private val context: Context, scope: CoroutineScope) {
             currentIndex = c.currentMediaItemIndex,
             shuffle = c.shuffleModeEnabled,
             repeatMode = c.repeatMode,
+            musicVolume = c.volume.coerceIn(0f, 1f),
             queue = queue,
         )
     }
@@ -132,6 +134,11 @@ class PlayerConnection(private val context: Context, scope: CoroutineScope) {
     fun next() { controller?.seekToNext() }
     fun previous() { controller?.seekToPrevious() }
     fun seekTo(ms: Long) { controller?.seekTo(ms) }
+    fun setVolume(volume: Float) {
+        val clamped = volume.coerceIn(0f, 1f)
+        controller?.volume = clamped
+        _state.value = _state.value.copy(musicVolume = clamped)
+    }
     fun jumpTo(index: Int) { controller?.run { seekTo(index, 0L); play() } }
     fun move(from: Int, to: Int) {
         val c = controller ?: return

@@ -19,6 +19,7 @@ sealed class LyricsResolution {
         val rawSynced: String?,
         val rawPlain: String?,
         val source: LyricsSource,
+        val offsetMs: Long = 0L,
     ) : LyricsResolution()
 
     data class ChooseCandidate(
@@ -37,7 +38,7 @@ sealed class LyricsResolution {
 
 /**
  * Repositorio nativo de letras en cascada (solo bajo demanda al abrir la vista de letras):
- *  1. Caché local en Room (`lyrics_cache`) -> carga instantánea sin internet.
+ *  1. Caché local en Room (`lyrics_cache`) -> carga instantánea sin internet (con `offsetMs`).
  *  2. Archivo `.lrc` hermano en la misma carpeta SAF (solo lectura) -> se guarda en Room al instante.
  *  3. LRCLIB `/api/get` con título y artista limpios -> si coincide exacto, se guarda en Room.
  *  4. LRCLIB `/api/search` -> devuelve candidatos para que el usuario elija y se guarde en Room.
@@ -72,6 +73,7 @@ class LyricsRepository(
                         rawSynced = cached.syncedLyrics,
                         rawPlain = cached.plainLyrics,
                         source = LyricsSource.fromName(cached.source),
+                        offsetMs = cached.offsetMs,
                     )
                 }
             }
@@ -90,6 +92,7 @@ class LyricsRepository(
                         source = LyricsSource.LOCAL_LRC.name,
                         instrumental = false,
                         updatedAt = System.currentTimeMillis(),
+                        offsetMs = 0L,
                     )
                     lyricsDao.upsert(entity)
                     return LyricsResolution.Ready(
@@ -97,6 +100,7 @@ class LyricsRepository(
                         rawSynced = entity.syncedLyrics,
                         rawPlain = entity.plainLyrics,
                         source = LyricsSource.LOCAL_LRC,
+                        offsetMs = 0L,
                     )
                 }
             }
@@ -169,6 +173,7 @@ class LyricsRepository(
             source = source.name,
             instrumental = candidate.instrumental,
             updatedAt = System.currentTimeMillis(),
+            offsetMs = 0L,
         )
         lyricsDao.upsert(entity)
         val parsed = LrcParser.parse(entity.syncedLyrics, entity.plainLyrics, entity.instrumental)
@@ -177,6 +182,7 @@ class LyricsRepository(
             rawSynced = entity.syncedLyrics,
             rawPlain = entity.plainLyrics,
             source = source,
+            offsetMs = 0L,
         )
     }
 
@@ -187,6 +193,7 @@ class LyricsRepository(
             lyricsDao.delete(trackId)
             return null
         }
+        val prevOffset = lyricsDao.get(trackId)?.offsetMs ?: 0L
         val parsed = LrcParser.parse(clean)
         val entity = LyricsEntity(
             trackId = trackId,
@@ -195,6 +202,7 @@ class LyricsRepository(
             source = LyricsSource.USER_MANUAL.name,
             instrumental = false,
             updatedAt = System.currentTimeMillis(),
+            offsetMs = prevOffset,
         )
         lyricsDao.upsert(entity)
         return LyricsResolution.Ready(
@@ -202,7 +210,14 @@ class LyricsRepository(
             rawSynced = entity.syncedLyrics,
             rawPlain = entity.plainLyrics,
             source = LyricsSource.USER_MANUAL,
+            offsetMs = prevOffset,
         )
+    }
+
+    /** Persiste la sincronía fina (`offsetMs`) por canción en Room. */
+    suspend fun updateOffset(trackId: Long, offsetMs: Long) {
+        val clamped = offsetMs.coerceIn(-30_000L, 30_000L)
+        lyricsDao.updateOffset(trackId, clamped, System.currentTimeMillis())
     }
 
     suspend fun clearCachedLyrics(trackId: Long) {

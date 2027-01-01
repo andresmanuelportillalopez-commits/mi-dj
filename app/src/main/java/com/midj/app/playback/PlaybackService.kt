@@ -3,6 +3,7 @@ package com.midj.app.playback
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.os.Bundle
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
@@ -15,30 +16,58 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.source.ShuffleOrder
+import androidx.media3.session.CommandButton
+import androidx.media3.session.DefaultMediaNotificationProvider
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
+import androidx.media3.session.SessionCommand
+import androidx.media3.session.SessionResult
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
 import com.midj.app.MainActivity
 import com.midj.app.MiDjApp
+import com.midj.app.R
 import com.midj.core.audio.ShufflePlan
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.launch
 
 /**
- * Servicio de reproducción (v1.1.1):
- *  - Segundo plano, notificación, pantalla de bloqueo y Bluetooth vía MediaSession.
+ * Servicio de reproducción de Pulsar (v1.3):
+ *  - Segundo plano, notificación Media3 con ícono monocromático `ic_pulsar_notification` y
+ *    botones personalizados Aleatorio y Repetir (configurables desde Ajustes).
  *  - Cadena de audio: DspAudioProcessor (software 32-bit Float Biquad IIR, 15 bandas) → VisualizerAudioProcessor.
  *  - ShuffleAwarePlayer: reconstruye DefaultShuffleOrder colocando la canción actual al principio
- *    para recorrer el 100 % de las pistas sin truncarse, y mantiene el botón «Siguiente» siempre
- *    disponible en notificaciones y controles Bluetooth regenerando ciclos sin repetir la última pista.
+ *    para recorrer el 100 % de las pistas sin truncarse, y mantiene «Siguiente» siempre disponible.
  */
 @OptIn(UnstableApi::class)
 class PlaybackService : MediaSessionService() {
 
     private var session: MediaSession? = null
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var showExtraNotifControls: Boolean = true
+
+    companion object {
+        private const val ACTION_TOGGLE_SHUFFLE = "com.midj.app.ACTION_TOGGLE_SHUFFLE"
+        private const val ACTION_CYCLE_REPEAT = "com.midj.app.ACTION_CYCLE_REPEAT"
+
+        private val CMD_TOGGLE_SHUFFLE = SessionCommand(ACTION_TOGGLE_SHUFFLE, Bundle.EMPTY)
+        private val CMD_CYCLE_REPEAT = SessionCommand(ACTION_CYCLE_REPEAT, Bundle.EMPTY)
+    }
 
     override fun onCreate() {
         super.onCreate()
         val app = application as MiDjApp
+
+        // Notificación profesional Media3 con el ícono minimalista de Pulsar
+        val notifProvider = DefaultMediaNotificationProvider(this).apply {
+            setSmallIcon(R.drawable.ic_pulsar_notification)
+        }
+        setMediaNotificationProvider(notifProvider)
+
         val renderersFactory = object : DefaultRenderersFactory(this) {
             override fun buildAudioSink(
                 context: Context,
@@ -68,6 +97,17 @@ class PlaybackService : MediaSessionService() {
 
         val shufflePlayer = ShuffleAwarePlayer(exoPlayer)
 
+        fun refreshNotificationButtons() {
+            val s = session ?: return
+            s.setCustomLayout(
+                buildNotificationButtons(
+                    shuffleEnabled = shufflePlayer.shuffleModeEnabled,
+                    repeatMode = shufflePlayer.repeatMode,
+                    showExtras = showExtraNotifControls,
+                )
+            )
+        }
+
         exoPlayer.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 // Al terminar el último tema de un ciclo aleatorio, regeneramos nuevo ciclo sin repetir inmediatamente.
@@ -79,6 +119,14 @@ class PlaybackService : MediaSessionService() {
                     shufflePlayer.startFreshShuffleCycleAvoidingCurrent()
                 }
             }
+
+            override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) {
+                refreshNotificationButtons()
+            }
+
+            override fun onRepeatModeChanged(repeatMode: Int) {
+                refreshNotificationButtons()
+            }
         })
 
         val openApp = PendingIntent.getActivity(
@@ -89,7 +137,53 @@ class PlaybackService : MediaSessionService() {
 
         session = MediaSession.Builder(this, shufflePlayer)
             .setSessionActivity(openApp)
+            .setCustomLayout(
+                buildNotificationButtons(
+                    shuffleEnabled = shufflePlayer.shuffleModeEnabled,
+                    repeatMode = shufflePlayer.repeatMode,
+                    showExtras = showExtraNotifControls,
+                )
+            )
             .setCallback(object : MediaSession.Callback {
+                override fun onConnect(
+                    session: MediaSession,
+                    controller: MediaSession.ControllerInfo,
+                ): MediaSession.ConnectionResult {
+                    val sessionCommands = MediaSession.ConnectionResult.DEFAULT_SESSION_COMMANDS
+                        .buildUpon()
+                        .add(CMD_TOGGLE_SHUFFLE)
+                        .add(CMD_CYCLE_REPEAT)
+                        .build()
+                    return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
+                        .setAvailableSessionCommands(sessionCommands)
+                        .build()
+                }
+
+                override fun onCustomCommand(
+                    session: MediaSession,
+                    controller: MediaSession.ControllerInfo,
+                    customCommand: SessionCommand,
+                    args: Bundle,
+                ): ListenableFuture<SessionResult> {
+                    when (customCommand.customAction) {
+                        ACTION_TOGGLE_SHUFFLE -> {
+                            shufflePlayer.shuffleModeEnabled = !shufflePlayer.shuffleModeEnabled
+                            refreshNotificationButtons()
+                            return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+                        }
+                        ACTION_CYCLE_REPEAT -> {
+                            shufflePlayer.repeatMode = when (shufflePlayer.repeatMode) {
+                                Player.REPEAT_MODE_OFF -> Player.REPEAT_MODE_ALL
+                                Player.REPEAT_MODE_ALL -> Player.REPEAT_MODE_ONE
+                                else -> Player.REPEAT_MODE_OFF
+                            }
+                            refreshNotificationButtons()
+                            return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+                        }
+                    }
+                    return super.onCustomCommand(session, controller, customCommand, args)
+                }
+
                 override fun onAddMediaItems(
                     mediaSession: MediaSession,
                     controller: MediaSession.ControllerInfo,
@@ -103,6 +197,57 @@ class PlaybackService : MediaSessionService() {
                 }
             })
             .build()
+
+        // Observa en vivo el interruptor de Ajustes «Controles extra en notificación (Aleatorio / Repetir)»
+        serviceScope.launch {
+            app.settings.notificationExtraControls.distinctUntilChanged().collect { enabled ->
+                showExtraNotifControls = enabled
+                refreshNotificationButtons()
+            }
+        }
+    }
+
+    private fun buildNotificationButtons(
+        shuffleEnabled: Boolean,
+        repeatMode: Int,
+        showExtras: Boolean,
+    ): List<CommandButton> {
+        if (!showExtras) return emptyList()
+
+        val shuffleBtn = CommandButton.Builder(
+            if (shuffleEnabled) CommandButton.ICON_SHUFFLE_ON else CommandButton.ICON_SHUFFLE_OFF
+        )
+            .setSessionCommand(CMD_TOGGLE_SHUFFLE)
+            .setCustomIconResId(
+                if (shuffleEnabled) R.drawable.ic_notif_shuffle_on else R.drawable.ic_notif_shuffle_off
+            )
+            .setDisplayName(if (shuffleEnabled) "Aleatorio activo" else "Aleatorio")
+            .build()
+
+        val (repeatIconConst, repeatIconRes, repeatLabel) = when (repeatMode) {
+            Player.REPEAT_MODE_ONE -> Triple(
+                CommandButton.ICON_REPEAT_ONE,
+                R.drawable.ic_notif_repeat_one,
+                "Repetir una canción",
+            )
+            Player.REPEAT_MODE_ALL -> Triple(
+                CommandButton.ICON_REPEAT_ALL,
+                R.drawable.ic_notif_repeat_all,
+                "Repetir lista",
+            )
+            else -> Triple(
+                CommandButton.ICON_REPEAT_OFF,
+                R.drawable.ic_notif_repeat_off,
+                "Repetir",
+            )
+        }
+        val repeatBtn = CommandButton.Builder(repeatIconConst)
+            .setSessionCommand(CMD_CYCLE_REPEAT)
+            .setCustomIconResId(repeatIconRes)
+            .setDisplayName(repeatLabel)
+            .build()
+
+        return listOf(shuffleBtn, repeatBtn)
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = session
@@ -115,6 +260,7 @@ class PlaybackService : MediaSessionService() {
     }
 
     override fun onDestroy() {
+        serviceScope.cancel()
         (application as MiDjApp).equalizer.markServiceActive(false)
         session?.run {
             player.release()

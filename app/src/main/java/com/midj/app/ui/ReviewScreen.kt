@@ -593,7 +593,7 @@ fun TrackClassifyScreen(
                             IconButton(
                                 onClick = {
                                     val cm = context.getSystemService(ClipboardManager::class.java)
-                                    cm.setPrimaryClip(ClipData.newPlainText("Análisis Mi DJ", data.analysisLog))
+                                    cm.setPrimaryClip(ClipData.newPlainText("Análisis Pulsar", data.analysisLog))
                                 },
                                 modifier = Modifier.size(44.dp),
                             ) {

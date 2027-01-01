@@ -54,8 +54,6 @@ import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.midj.app.data.TrackEntity
 import com.midj.app.playback.PlayerUiState
-import com.midj.app.ui.theme.Accent
-import com.midj.app.ui.theme.AccentCyan
 import java.io.File
 
 @Composable
@@ -142,8 +140,8 @@ fun TrackRow(
 }
 
 /**
- * Botón principal AMOLED de v1.1: esquinas redondeadas consistentes (14dp),
- * borde sutil iluminado esmeralda/cian y micro-animación suave al pulsar.
+ * Botón principal AMOLED de Pulsar: esquinas redondeadas consistentes (14dp),
+ * borde iluminado coherente con el color de acento unificado y micro-animación suave al pulsar.
  */
 @Composable
 fun BigButton(
@@ -153,6 +151,8 @@ fun BigButton(
     modifier: Modifier = Modifier,
     tonal: Boolean = false,
 ) {
+    val accent = MaterialTheme.colorScheme.primary
+    val accent2 = MaterialTheme.colorScheme.secondary
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
     val scale by animateFloatAsState(if (pressed) 0.97f else 1f, label = "btnScale")
@@ -179,8 +179,8 @@ fun BigButton(
                 width = 1.dp,
                 brush = Brush.linearGradient(
                     listOf(
-                        Accent.copy(alpha = 0.45f),
-                        AccentCyan.copy(alpha = 0.35f),
+                        accent.copy(alpha = 0.45f),
+                        accent2.copy(alpha = 0.35f),
                     )
                 ),
             ),
@@ -193,10 +193,10 @@ fun BigButton(
             interactionSource = interaction,
             shape = shape,
             colors = ButtonDefaults.buttonColors(
-                containerColor = MaterialTheme.colorScheme.primary,
+                containerColor = accent,
                 contentColor = MaterialTheme.colorScheme.onPrimary,
             ),
-            border = BorderStroke(1.dp, AccentCyan.copy(alpha = 0.55f)),
+            border = BorderStroke(1.dp, accent2.copy(alpha = 0.55f)),
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
             modifier = modifier.heightIn(min = 52.dp).scale(scale),
         ) { content() }
@@ -204,8 +204,7 @@ fun BigButton(
 }
 
 /**
- * Botón destacado compacto con borde iluminado esmeralda/cian sobre #0D1117 / #11161D,
- * estado activo nítido y micro-animación suave (para Rueda DJ y Ordenar / Agrupar).
+ * Botón destacado compacto con borde iluminado coherente con el color de acento unificado.
  */
 @Composable
 fun ActionPillButton(
@@ -215,6 +214,8 @@ fun ActionPillButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val accent = MaterialTheme.colorScheme.primary
+    val accent2 = MaterialTheme.colorScheme.secondary
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
     val scale by animateFloatAsState(if (pressed) 0.96f else 1f, label = "pillScale")
@@ -229,8 +230,8 @@ fun ActionPillButton(
         border = BorderStroke(
             width = if (active) 1.3.dp else 1.dp,
             brush = Brush.linearGradient(
-                if (active) listOf(Accent, AccentCyan)
-                else listOf(Accent.copy(alpha = 0.50f), AccentCyan.copy(alpha = 0.35f))
+                if (active) listOf(accent, accent2)
+                else listOf(accent.copy(alpha = 0.50f), accent2.copy(alpha = 0.35f))
             ),
         ),
         modifier = modifier.heightIn(min = 46.dp).scale(scale),
@@ -243,7 +244,7 @@ fun ActionPillButton(
             Icon(
                 icon,
                 null,
-                tint = if (active) MaterialTheme.colorScheme.onPrimaryContainer else Accent,
+                tint = if (active) MaterialTheme.colorScheme.onPrimaryContainer else accent,
                 modifier = Modifier.size(20.dp),
             )
             Spacer(Modifier.width(8.dp))

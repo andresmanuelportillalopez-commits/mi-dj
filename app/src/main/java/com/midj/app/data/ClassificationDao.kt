@@ -192,6 +192,12 @@ interface ClassificationDao {
     @Query("DELETE FROM artist_manual WHERE artistId = :artistId")
     suspend fun deleteArtistManual(artistId: Long)
 
+    @Query("UPDATE track_classification SET needsReview = 0, isDifficult = 0, reviewReasons = '' WHERE trackId IN (:ids)")
+    suspend fun markTracksAsReviewed(ids: List<Long>)
+
+    @Query("UPDATE track SET decadeConfirmed = 1, decadeReview = NULL WHERE id IN (:ids)")
+    suspend fun markDecadeConfirmed(ids: List<Long>)
+
     @Query("DELETE FROM track_classification WHERE trackId NOT IN (SELECT id FROM track)")
     suspend fun pruneOrphanTrackClass()
 

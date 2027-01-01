@@ -117,7 +117,7 @@ data class AppStrings(
 
 val SpanishStrings = AppStrings(
     isEnglish = false,
-    navDj = "Mi DJ",
+    navDj = "Pulsar",
     navLibrary = "Biblioteca",
     navReview = "Por revisar",
     navSettings = "Ajustes",
@@ -142,7 +142,7 @@ val SpanishStrings = AppStrings(
     playCount = { n -> "Reproducir ($n)" },
     shuffle = "Aleatorio",
     noMatchesTitle = { q -> "No hay canciones para «$q»" },
-    noMatchesBody = "Mi DJ nunca rellena con canciones que no cumplen tus filtros exactos. Ajusta los chips, revisa tus exclusiones o clasifica más canciones.",
+    noMatchesBody = "Pulsar nunca rellena con canciones que no cumplen tus filtros exactos. Ajusta los chips, revisa tus exclusiones o clasifica más canciones.",
     activeSuffix = { n -> " · $n activos" },
     nowPlaying = "Reproduciendo",
     nothingPlaying = "Nada en reproducción",
@@ -219,7 +219,7 @@ val SpanishStrings = AppStrings(
 
 val EnglishStrings = AppStrings(
     isEnglish = true,
-    navDj = "Mi DJ",
+    navDj = "Pulsar",
     navLibrary = "Library",
     navReview = "To Review",
     navSettings = "Settings",
@@ -244,7 +244,7 @@ val EnglishStrings = AppStrings(
     playCount = { n -> "Play ($n)" },
     shuffle = "Shuffle",
     noMatchesTitle = { q -> "No tracks match «$q»" },
-    noMatchesBody = "Mi DJ never pads playlists with non-matching songs. Adjust chips, check exclusions, or classify more tracks.",
+    noMatchesBody = "Pulsar never pads playlists with non-matching songs. Adjust chips, check exclusions, or classify more tracks.",
     activeSuffix = { n -> " · $n active" },
     nowPlaying = "Now Playing",
     nothingPlaying = "Nothing playing",

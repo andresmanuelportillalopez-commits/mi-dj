@@ -831,7 +831,7 @@ fun RunLogScreen(vm: MainViewModel, onBack: () -> Unit) {
                     Icons.Filled.ContentCopy,
                     onClick = {
                         val cm = context.getSystemService(ClipboardManager::class.java)
-                        cm.setPrimaryClip(ClipData.newPlainText("Registro Mi DJ", vm.runLogFullText()))
+                        cm.setPrimaryClip(ClipData.newPlainText("Registro Pulsar", vm.runLogFullText()))
                         copied = true
                     },
                     modifier = Modifier.weight(1f),
