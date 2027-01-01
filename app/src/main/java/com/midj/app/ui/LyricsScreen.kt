@@ -137,11 +137,13 @@ fun LyricsScreen(
     val stemCache by vm.stemCache.collectAsState()
     val separationState by vm.vocalSeparation.collectAsState()
     val alignmentState by vm.forcedAlignment.collectAsState()
+    val aiDiagnosticsReport by vm.aiDiagnosticsReport.collectAsState()
     val stemVocalGain by vm.stemVocalGain.collectAsState()
     val activeStemTrackId by vm.activeStemTrackId.collectAsState()
     val accentColor = LocalAccentColor.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    var showAiLogsDialog by remember { mutableStateOf(false) }
 
     val vocalModelReady = aiModels.any {
         it.slot == com.midj.app.ai.OnnxModelSlot.VOCAL_SEPARATOR &&
@@ -382,10 +384,11 @@ fun LyricsScreen(
                 if (!ctcModelReady) {
                     onOpenSettings()
                 } else {
-                    vm.alignLyricsWithAi(currentTrackId)
+                    vm.alignLyricsWithAi(currentTrackId, songTitle = playerState.title)
                 }
             },
             onCancelAlignment = vm::cancelForcedAlignment,
+            onOpenAiLogs = { showAiLogsDialog = true },
             onStemVocalGainChange = vm::setStemVocalGain,
         )
     } else {
@@ -601,6 +604,15 @@ fun LyricsScreen(
                 }
             }
         }
+    }
+
+    if (showAiLogsDialog) {
+        AiDiagnosticsConsoleDialog(
+            report = aiDiagnosticsReport,
+            isRunning = separationState.running || alignmentState.running,
+            onClear = vm::clearAiDiagnostics,
+            onDismiss = { showAiLogsDialog = false },
+        )
     }
 
     if (showSyncSheet && currentTrackId > 0L && syncedLines.isNotEmpty()) {

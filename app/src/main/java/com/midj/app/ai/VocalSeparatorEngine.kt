@@ -10,6 +10,7 @@ import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.net.Uri
 import android.os.Build
+import android.os.SystemClock
 import com.midj.core.audio.MdxStftProcessor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -45,29 +46,39 @@ data class VocalSeparationState(
 
 /**
  * Motor de Separación Vocal Offline (`UVR-MDX-NET` vía ONNX Runtime Android) en **streaming en disco**
- * (Pulsar v1.6.1 — pico de heap JVM < 25 MB incluso en pistas > 10 minutos):
+ * (Pulsar v1.6.2 — aceleración `NNAPI`/`XNNPACK` 4h, overlap rápido 25 %, heap JVM O(1) < 25 MB):
  *  - Lee el archivo original (`.flac`, `.mp3`, `.m4a`, `.wav`, `.ogg`) estrictamente en modo
  *    solo lectura (`MediaExtractor` + `MediaCodec`) y escribe PCM estéreo `44,100 Hz` 16-bit en
- *    un archivo temporal `input_44k.pcm` en `cacheDir` (sin cargar toda la canción en RAM).
- *  - Carga el modelo ONNX siempre por ruta de archivo (`modelFile.absolutePath`, memoria nativa C++).
- *  - Ejecuta STFT -> `OrtSession` -> iSTFT segmento por segmento reutilizando los mismos búferes
- *    `FloatArray`, manteniendo en RAM solo el solapamiento (*overlap-add*) de 1 segmento y escribiendo
- *    cada bloque finalizado directamente en `instrumental.wav.tmp` y `vocals.wav.tmp`.
- *  - Al terminar actualiza los 44 bytes del encabezado WAV, renombra de forma atómica y borra `input_44k.pcm`.
+ *    un archivo temporal `input_44k.pcm` en `cacheDir`.
+ *  - Carga el modelo ONNX vía [OnnxSessionFactory] (`NNAPI + XNNPACK` 4 hilos con fallback seguro
+ *    a `XNNPACK + CPU (4h)`), siempre por ruta de archivo (memoria nativa C++).
+ *  - Ejecuta STFT -> `OrtSession` -> iSTFT segmento por segmento con **overlap 25 %** (paso 75 %)
+ *    y ventana cosenoidal solo en bordes de solapamiento, escribiendo directamente en
+ *    `instrumental.wav.tmp` y `vocals.wav.tmp`.
+ *  - Registra métricas precisas en [AiDiagnosticsLogger].
  */
 class VocalSeparatorEngine(
     private val context: Context,
     private val modelManager: AiModelManager,
+    private val diagnostics: AiDiagnosticsLogger,
 ) {
     companion object {
         const val TARGET_SAMPLE_RATE = 44_100
         private const val DEFAULT_HOP_SIZE = 1024
-        private const val OVERLAP_RATIO = 0.25f
+        private const val OVERLAP_RATIO = 0.25f // 25 % solapamiento -> paso 75 %
+        private const val OVERLAP_PCT = 25
         private const val MAX_DECODE_MINUTES = 15
         private const val MAX_SAMPLES_PER_CHANNEL = TARGET_SAMPLE_RATE * 60 * MAX_DECODE_MINUTES
         private const val STEREO_16_FRAME_BYTES = 4
         private const val WAV_HEADER_BYTES = 44
     }
+
+    private data class DecodeMeta(
+        val totalFrames: Int,
+        val origSampleRate: Int,
+        val origChannels: Int,
+        val decodeMs: Long,
+    )
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var activeJob: Job? = null
@@ -105,6 +116,12 @@ class VocalSeparatorEngine(
 
         activeJob?.cancel()
         activeJob = scope.launch {
+            var currentPhase = "Inicio separación vocal"
+            diagnostics.startRun(
+                title = songTitle.ifBlank { "Canción #$songId" },
+                songId = songId,
+                modeLabel = "Preparar pista (Separación + CTC)",
+            )
             _state.value = VocalSeparationState(
                 running = true,
                 songId = songId,
@@ -124,51 +141,60 @@ class VocalSeparatorEngine(
                 tmpVoc.delete()
 
                 // 1. Decodificar archivo original en solo lectura directo a input_44k.pcm (0 % -> 15 %)
-                val totalFrames = decodeToRawStereo44kPcm(sourceUri, rawInputPcm) { p ->
+                currentPhase = "Decodificación PCM streaming"
+                val decodeMeta = decodeToRawStereo44kPcm(sourceUri, rawInputPcm) { p ->
                     _state.value = _state.value.copy(
                         progress = (0.02f + p * 0.13f).coerceIn(0.02f, 0.15f),
                         stageLabel = "Decodificando audio en streaming…",
                     )
                 }
                 ensureActive()
-                if (totalFrames < TARGET_SAMPLE_RATE / 4) {
+                if (decodeMeta.totalFrames < TARGET_SAMPLE_RATE / 4) {
                     error("El archivo de audio es demasiado corto o no se pudo decodificar.")
                 }
+                val audioDurationMs = ((decodeMeta.totalFrames.toDouble() / TARGET_SAMPLE_RATE.toDouble()) * 1000.0).toLong()
+                diagnostics.logDecodeSummary(
+                    origSampleRate = decodeMeta.origSampleRate,
+                    origChannels = decodeMeta.origChannels,
+                    durationMs = audioDurationMs,
+                    decodeMs = decodeMeta.decodeMs,
+                )
 
-                // 2. Inferencia UVR-MDX-NET por streaming (solo ruta de archivo en memoria nativa C++)
+                // 2. Inferencia UVR-MDX-NET por streaming con aceleración NNAPI/XNNPACK (4 hilos)
+                currentPhase = "Carga sesión UVR-MDX-NET"
                 _state.value = _state.value.copy(
                     progress = 0.16f,
                     stageLabel = "Cargando motor UVR-MDX-NET…",
                 )
                 val modelFile = modelManager.modelFile(slot)
                 val env = OrtEnvironment.getEnvironment()
-                val cores = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
 
-                val writtenFrames = OrtSession.SessionOptions().use { opts ->
-                    opts.setIntraOpNumThreads(cores)
-                    opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-                    env.createSession(modelFile.absolutePath, opts).use { session ->
-                        runMdxStreamingOverlapAdd(
-                            env = env,
-                            session = session,
-                            rawInputPcm = rawInputPcm,
-                            totalFrames = totalFrames,
-                            outputsInstrumental = slot.outputsInstrumental,
-                            tmpInst = tmpInst,
-                            tmpVoc = tmpVoc,
-                        ) { frac ->
-                            val pct = (16f + frac * 78f).coerceIn(16f, 94f)
-                            _state.value = _state.value.copy(
-                                progress = pct / 100f,
-                                stageLabel = "Separando voz (${pct.roundToInt()} %)…",
-                            )
-                        }
+                val writtenFrames = OnnxSessionFactory.create(env, modelFile, OnnxSessionFactory.DEFAULT_INTRA_OP_THREADS).use { managed ->
+                    currentPhase = "Inferencia UVR-MDX-NET (${managed.activeProvider})"
+                    runMdxStreamingOverlapAdd(
+                        env = env,
+                        session = managed.session,
+                        activeProvider = managed.activeProvider,
+                        fallbackReason = managed.fallbackReason,
+                        rawInputPcm = rawInputPcm,
+                        totalFrames = decodeMeta.totalFrames,
+                        audioDurationMs = audioDurationMs,
+                        outputsInstrumental = slot.outputsInstrumental,
+                        tmpInst = tmpInst,
+                        tmpVoc = tmpVoc,
+                    ) { frac ->
+                        val pct = (16f + frac * 78f).coerceIn(16f, 94f)
+                        _state.value = _state.value.copy(
+                            progress = pct / 100f,
+                            stageLabel = "Separando voz (${pct.roundToInt()} %)…",
+                        )
                     }
                 }
                 // OrtSession ya está cerrada aquí antes de finalizar WAVs e invocar onFinished (CTC)
                 ensureActive()
 
                 // 3. Actualizar encabezados WAV (44 bytes) y confirmar archivos de forma atómica
+                currentPhase = "Escritura encabezados WAV"
                 _state.value = _state.value.copy(
                     progress = 0.96f,
                     stageLabel = "Finalizando pistas separadas…",
@@ -196,10 +222,12 @@ class VocalSeparatorEngine(
             } catch (_: CancellationException) {
                 tmpInst.delete()
                 tmpVoc.delete()
+                diagnostics.logCancelled(currentPhase)
                 _state.value = VocalSeparationState(running = false)
             } catch (t: Throwable) {
                 tmpInst.delete()
                 tmpVoc.delete()
+                diagnostics.logError(currentPhase, t)
                 _state.value = VocalSeparationState(
                     running = false,
                     songId = songId,
@@ -226,18 +254,17 @@ class VocalSeparatorEngine(
     }
 
     /**
-     * Ejecuta inferencia UVR-MDX-NET por segmentos en **streaming directo desde/hacia disco**:
-     *  - Reutiliza un único búfer tensorial (`tensorBuf`) y búferes de 1 segmento (`origSegL/R`,
-     *    `recL/R`, `accL/R/W`), manteniendo el pico de heap JVM constante (~22 MB) sin importar
-     *    la duración de la canción.
-     *  - Como `overlap <= segLen / 2`, cada bloque `[0, step)` queda definitivo al cerrar el
-     *    segmento actual y se escribe de inmediato en [tmpInst] y [tmpVoc].
+     * Ejecuta inferencia UVR-MDX-NET por segmentos en **streaming directo desde/hacia disco**
+     * con overlap rápido del **25 %** (paso = 75 % del segmento) y fundido cosenoidal en bordes.
      */
     private suspend fun runMdxStreamingOverlapAdd(
         env: OrtEnvironment,
         session: OrtSession,
+        activeProvider: String,
+        fallbackReason: String?,
         rawInputPcm: File,
         totalFrames: Int,
+        audioDurationMs: Long,
         outputsInstrumental: Boolean,
         tmpInst: File,
         tmpVoc: File,
@@ -258,10 +285,11 @@ class VocalSeparatorEngine(
 
         val stft = MdxStftProcessor(nFft = nFft, hopSize = DEFAULT_HOP_SIZE, dimF = dimF, dimT = dimT)
         val segLen = stft.segmentSamples
+        // Overlap rápido del 25 % (paso = 75 % del segmento)
         val overlap = (segLen * OVERLAP_RATIO).toInt().coerceIn(DEFAULT_HOP_SIZE, segLen / 2)
         val step = (segLen - overlap).coerceAtLeast(DEFAULT_HOP_SIZE)
 
-        // Ventana de fundido trapezoidal con bordes cosenoidales para overlap-add limpio
+        // Ventana de fundido cosenoidal/Hann aplicada exclusivamente sobre los bordes de solapamiento (25 %)
         val fadeWindow = FloatArray(segLen) { i ->
             when {
                 i < overlap -> (0.5 - 0.5 * cos(PI * i / overlap)).toFloat()
@@ -278,6 +306,16 @@ class VocalSeparatorEngine(
             pos += step
         }
         val numSegs = segStarts.size.coerceAtLeast(1)
+
+        diagnostics.logVocalSeparationStart(
+            provider = activeProvider,
+            fallbackReason = fallbackReason,
+            dimF = dimF,
+            dimT = dimT,
+            segSamples = segLen,
+            overlapPct = OVERLAP_PCT,
+            totalBlocks = numSegs,
+        )
 
         // Búferes fijos reutilizados en TODAS las iteraciones (O(1) RAM)
         val origSegL = FloatArray(segLen)
@@ -297,6 +335,9 @@ class VocalSeparatorEngine(
         val blankHeader = ByteArray(WAV_HEADER_BYTES)
         var writtenFrames = 0
 
+        val totalStartMs = SystemClock.elapsedRealtime()
+        var accBlockMs = 0L
+
         RandomAccessFile(rawInputPcm, "r").use { pcmRaf ->
             BufferedOutputStream(FileOutputStream(tmpInst), 64 * 1024).use { instOut ->
                 BufferedOutputStream(FileOutputStream(tmpVoc), 64 * 1024).use { vocOut ->
@@ -306,6 +347,7 @@ class VocalSeparatorEngine(
 
                     for ((segIdx, start) in segStarts.withIndex()) {
                         coroutineContext.ensureActive()
+                        val blockStart = SystemClock.elapsedRealtime()
                         val copyCount = minOf(segLen, totalFrames - start)
 
                         readStereo16Segment(
@@ -321,7 +363,7 @@ class VocalSeparatorEngine(
                             origSegR.fill(0f, copyCount, segLen)
                         }
 
-                        // STFT -> tensorBuf (sin nueva asignación de 12 MB)
+                        // STFT -> tensorBuf (reutilizado sin asignación extra)
                         stft.stftToMdxTensorInto(origSegL, origSegR, tensorBuf, stftWork)
 
                         // Inferencia ONNX reutilizando tensorBuf para la salida
@@ -417,6 +459,7 @@ class VocalSeparatorEngine(
                         accR.fill(0f, carryLen, segLen)
                         accW.fill(0f, carryLen, segLen)
 
+                        accBlockMs += (SystemClock.elapsedRealtime() - blockStart)
                         onProgress((segIdx + 1).toFloat() / numSegs.toFloat())
                     }
 
@@ -425,6 +468,14 @@ class VocalSeparatorEngine(
                 }
             }
         }
+
+        val totalMs = (SystemClock.elapsedRealtime() - totalStartMs).coerceAtLeast(1L)
+        diagnostics.logVocalSeparationDone(
+            blocksProcessed = numSegs,
+            avgMsPerBlock = accBlockMs.toDouble() / numSegs.toDouble(),
+            totalInferenceMs = totalMs,
+            audioDurationMs = audioDurationMs,
+        )
         return writtenFrames
     }
 
@@ -474,7 +525,8 @@ class VocalSeparatorEngine(
         uri: Uri,
         destRawPcm: File,
         onProgress: (Float) -> Unit,
-    ): Int {
+    ): DecodeMeta {
+        val decodeStartMs = SystemClock.elapsedRealtime()
         val extractor = MediaExtractor()
         try {
             extractor.setDataSource(context, uri, null)
@@ -588,7 +640,12 @@ class VocalSeparatorEngine(
                     runCatching { codec.release() }
                 }
                 writer.flush()
-                return writer.writtenFrames
+                return DecodeMeta(
+                    totalFrames = writer.writtenFrames,
+                    origSampleRate = srcSampleRate,
+                    origChannels = srcChannels,
+                    decodeMs = (SystemClock.elapsedRealtime() - decodeStartMs).coerceAtLeast(1L),
+                )
             }
         } finally {
             runCatching { extractor.release() }

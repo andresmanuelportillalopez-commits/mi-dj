@@ -1,21 +1,27 @@
 package com.midj.core.lyrics
 
+import kotlin.math.ceil
 import kotlin.math.exp
+import kotlin.math.floor
 import kotlin.math.ln
 import kotlin.math.roundToLong
 
 /**
- * Motor puro de **Alineación Forzada CTC (Viterbi / Programación Dinámica)** en `:core` (Pulsar v1.6):
+ * Motor puro de **Alineación Forzada CTC (Viterbi / Programación Dinámica)** en `:core` (Pulsar v1.6.2):
  *  - Normaliza la letra conservando el mapeo exacto a cada palabra original (con soporte completo
  *    para español e inglés: `á, é, í, ó, ú, ü, ñ`, apóstrofes y signos de puntuación).
  *  - Dada una matriz `logProbs[T][V]` (de Wav2Vec2 / MMS-300M CTC sobre `vocals.wav` a `16,000 Hz`),
  *    encuentra la ruta óptima de Viterbi sobre la secuencia intercalada con *blank* CTC y asigna
  *    `[startMs, endMs]` exactos a **cada palabra** de cada línea, preservando pausas reales.
+ *  - Incluye [trimWordBoundsByVocalEnergy] para recortar silencios o residuos instrumentales al
+ *    inicio/fin de palabras estiradas usando la envolvente RMS vocal por fotograma.
  *  - Serializa directamente a formato **Enhanced LRC** (`[mm:ss.xx] <mm:ss.xx>palabra<mm:ss.xx>`).
  */
 object CtcViterbiAligner {
 
     const val DEFAULT_FRAME_DURATION_MS = 20.0 // Wav2Vec2 / MMS stride = 320 muestras a 16 kHz
+    const val MIN_TRIMMED_WORD_MS = 140L
+    const val LONG_WORD_ALERT_MS = 3_500L
 
     private val WHITESPACE = Regex("""\s+""")
 
@@ -33,6 +39,33 @@ object CtcViterbiAligner {
             )
         }
     }
+
+    /** Muestra de auditoría antes vs. después del recorte por energía vocal. */
+    data class WordTrimSample(
+        val text: String,
+        val beforeStartMs: Long,
+        val beforeEndMs: Long,
+        val afterStartMs: Long,
+        val afterEndMs: Long,
+    ) {
+        val finalDurationMs: Long get() = (afterEndMs - afterStartMs).coerceAtLeast(0L)
+    }
+
+    /** Métricas y alertas del recorte de palabras por energía vocal. */
+    data class EnergyTrimStats(
+        val trimmedWordsCount: Int = 0,
+        val totalMsTrimmed: Long = 0L,
+        val noiseFloorRms: Float = 0f,
+        val thresholdRms: Float = 0f,
+        val longWordAlerts: List<String> = emptyList(),
+        val firstSamples: List<WordTrimSample> = emptyList(),
+    )
+
+    /** Resultado de [trimWordBoundsByVocalEnergy] con palabras recortadas y estadísticas. */
+    data class EnergyTrimResult(
+        val words: List<TimedWord>,
+        val stats: EnergyTrimStats,
+    )
 
     private data class WordTokenSpec(
         val lineIndex: Int,
@@ -282,6 +315,193 @@ object CtcViterbiAligner {
             }
         }
         return ids
+    }
+
+    /**
+     * Recorta silencios o residuos instrumentales al inicio y al final de cada [TimedWord] usando
+     * la envolvente RMS vocal por fotograma ([frameRms], cada [frameDurationMs] ms):
+     *  - Calcula un piso de ruido y umbral adaptativo directamente sobre la energía de la pista.
+     *  - Garantiza duración mínima segura (`>= minWordDurationMs`, por defecto `140 ms`), orden
+     *    estricto `startMs < endMs` y cero superposición con palabras vecinas.
+     *  - Devuelve las palabras ajustadas junto con estadísticas de diagnóstico y muestra inicial.
+     */
+    fun trimWordBoundsByVocalEnergy(
+        words: List<TimedWord>,
+        frameRms: FloatArray,
+        frameDurationMs: Double = DEFAULT_FRAME_DURATION_MS,
+        minWordDurationMs: Long = MIN_TRIMMED_WORD_MS,
+        longWordAlertMs: Long = LONG_WORD_ALERT_MS,
+    ): EnergyTrimResult {
+        if (words.isEmpty() || frameRms.isEmpty() || frameDurationMs <= 0.0) {
+            return EnergyTrimResult(words = words, stats = EnergyTrimStats())
+        }
+
+        // 1. Calcular piso de ruido y umbral vocal adaptativo (percentil 15 vs. percentil 85)
+        val sorted = FloatArray(frameRms.size) { i ->
+            val v = frameRms[i]
+            if (v.isFinite() && v > 0f) v else 0f
+        }
+        sorted.sort()
+        val noiseFloorRms = sorted[(sorted.size * 0.15).toInt().coerceIn(0, sorted.lastIndex)]
+        val vocalRefRms = sorted[(sorted.size * 0.85).toInt().coerceIn(0, sorted.lastIndex)]
+        val dynamicSpan = (vocalRefRms - noiseFloorRms).coerceAtLeast(0f)
+        val rawThreshold = maxOf(
+            noiseFloorRms * 2.2f + 0.0025f,
+            noiseFloorRms + dynamicSpan * 0.16f,
+        )
+        val thresholdRms = if (vocalRefRms > noiseFloorRms + 1e-4f) {
+            rawThreshold.coerceAtMost(noiseFloorRms + dynamicSpan * 0.65f)
+        } else {
+            rawThreshold
+        }
+
+        // 2. Recortar cada palabra preservando monotonicidad, duración mínima y límites vecinos
+        val trimmedOut = ArrayList<TimedWord>(words.size)
+        val longAlerts = ArrayList<String>()
+        val samples = ArrayList<WordTrimSample>(8)
+        var trimmedCount = 0
+        var totalMsTrimmed = 0L
+        var prevEndMs = 0L
+        val lastFrameIdx = frameRms.lastIndex
+
+        for (idx in words.indices) {
+            val w = words[idx]
+            val origStart = maxOf(prevEndMs, w.startMs)
+            val origEnd = maxOf(w.endMs, origStart + 1L)
+            val nextStartLimit = words.getOrNull(idx + 1)?.startMs ?: Long.MAX_VALUE
+            val safeMaxEnd = minOf(origEnd, maxOf(origStart + 1L, nextStartLimit))
+
+            val fStart = floor(origStart / frameDurationMs).toInt().coerceIn(0, lastFrameIdx)
+            val fEndExcl = ceil(safeMaxEnd / frameDurationMs).toInt().coerceIn(fStart + 1, frameRms.size)
+
+            var firstActive = -1
+            var lastActive = -1
+            for (f in fStart until fEndExcl) {
+                if (frameRms[f] >= thresholdRms) {
+                    if (firstActive == -1) firstActive = f
+                    lastActive = f
+                }
+            }
+
+            var newStart = origStart
+            var newEnd = safeMaxEnd
+            if (firstActive != -1 && lastActive >= firstActive) {
+                newStart = maxOf(origStart, (firstActive * frameDurationMs).roundToLong())
+                newEnd = minOf(safeMaxEnd, ((lastActive + 1) * frameDurationMs).roundToLong())
+                if (newEnd < newStart) {
+                    val mid = (newStart + newEnd) / 2L
+                    newStart = mid
+                    newEnd = mid
+                }
+                val availableSpan = (safeMaxEnd - origStart).coerceAtLeast(1L)
+                val targetMin = minOf(minWordDurationMs, availableSpan)
+                if (newEnd - newStart < targetMin) {
+                    val mid = (newStart + newEnd) / 2L
+                    val maxStart = (safeMaxEnd - targetMin).coerceAtLeast(origStart)
+                    newStart = (mid - targetMin / 2L).coerceIn(origStart, maxStart)
+                    newEnd = (newStart + targetMin).coerceAtMost(safeMaxEnd)
+                }
+            }
+
+            // Garantizar startMs < endMs estricto y cero solapamiento
+            newStart = maxOf(prevEndMs, newStart)
+            if (newEnd <= newStart) {
+                newEnd = minOf(nextStartLimit, newStart + minOf(minWordDurationMs, 40L)).coerceAtLeast(newStart + 1L)
+            }
+
+            val savedMs = ((origEnd - origStart) - (newEnd - newStart)).coerceAtLeast(0L)
+            if (savedMs > 0L) {
+                trimmedCount++
+                totalMsTrimmed += savedMs
+            }
+
+            val finalDur = newEnd - newStart
+            if (finalDur > longWordAlertMs) {
+                longAlerts += "«${w.text}» (${finalDur} ms en ${formatMsCompact(newStart)}→${formatMsCompact(newEnd)})"
+            }
+            if (idx < 8) {
+                samples += WordTrimSample(
+                    text = w.text,
+                    beforeStartMs = w.startMs,
+                    beforeEndMs = w.endMs,
+                    afterStartMs = newStart,
+                    afterEndMs = newEnd,
+                )
+            }
+
+            trimmedOut += TimedWord(text = w.text, startMs = newStart, endMs = newEnd)
+            prevEndMs = newEnd
+        }
+
+        return EnergyTrimResult(
+            words = trimmedOut,
+            stats = EnergyTrimStats(
+                trimmedWordsCount = trimmedCount,
+                totalMsTrimmed = totalMsTrimmed,
+                noiseFloorRms = noiseFloorRms,
+                thresholdRms = thresholdRms,
+                longWordAlerts = longAlerts,
+                firstSamples = samples,
+            ),
+        )
+    }
+
+    /** Aplica [trimWordBoundsByVocalEnergy] a todas las líneas alineadas preservando frontera entre líneas. */
+    fun trimAlignedLinesByVocalEnergy(
+        lines: List<AlignedLine>,
+        frameRms: FloatArray,
+        frameDurationMs: Double = DEFAULT_FRAME_DURATION_MS,
+        minWordDurationMs: Long = MIN_TRIMMED_WORD_MS,
+    ): Pair<List<AlignedLine>, EnergyTrimStats> {
+        val flatWords = lines.flatMap { it.words }
+        val res = trimWordBoundsByVocalEnergy(
+            words = flatWords,
+            frameRms = frameRms,
+            frameDurationMs = frameDurationMs,
+            minWordDurationMs = minWordDurationMs,
+        )
+        var cursor = 0
+        val rebuilt = lines.map { line ->
+            val count = line.words.size
+            val slice = if (count > 0 && cursor + count <= res.words.size) {
+                res.words.subList(cursor, cursor + count)
+            } else {
+                line.words
+            }
+            cursor += count
+            AlignedLine(originalText = line.originalText, words = slice)
+        }
+        return rebuilt to res.stats
+    }
+
+    /** Calcula el porcentaje (`0f..100f`) de fotogramas cuyo argmax es el token `<blank>`. */
+    fun computeBlankFrameRatio(logProbs: Array<FloatArray>, blankId: Int): Float {
+        if (logProbs.isEmpty()) return 0f
+        var blankFrames = 0
+        for (row in logProbs) {
+            if (row.isEmpty()) continue
+            var bestIdx = 0
+            var bestVal = row[0]
+            for (v in 1 until row.size) {
+                if (row[v] > bestVal) {
+                    bestVal = row[v]
+                    bestIdx = v
+                }
+            }
+            if (bestIdx == blankId) blankFrames++
+        }
+        return (blankFrames.toFloat() * 100f) / logProbs.size.toFloat()
+    }
+
+    private fun formatMsCompact(ms: Long): String {
+        val clamped = ms.coerceAtLeast(0L)
+        val m = clamped / 60_000L
+        val s = (clamped % 60_000L) / 1000L
+        val cs = (clamped % 1000L) / 10L
+        val mm = if (m < 10) "0$m" else "$m"
+        val ss = if (s < 10) "0$s" else "$s"
+        val cc = if (cs < 10) "0$cs" else "$cs"
+        return "$mm:$ss.$cc"
     }
 
     private fun foldSpanishChar(ch: Char): Char = when (ch) {

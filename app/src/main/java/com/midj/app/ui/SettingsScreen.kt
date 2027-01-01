@@ -126,6 +126,9 @@ fun SettingsScreen(
     val ai by vm.aiSettings.collectAsState()
     val aiModels by vm.aiModels.collectAsState()
     val stemCache by vm.stemCache.collectAsState()
+    val aiDiagnosticsReport by vm.aiDiagnosticsReport.collectAsState()
+    val vocalSepState by vm.vocalSeparation.collectAsState()
+    val forcedAlignState by vm.forcedAlignment.collectAsState()
     val appearance by vm.appearance.collectAsState()
     val dspState by vm.equalizer.state.collectAsState()
     val backupMsg by vm.backupStatus.collectAsState()
@@ -138,6 +141,7 @@ fun SettingsScreen(
     var showAdvancedClassification by rememberSaveable { mutableStateOf(false) }
     var showClearLyricsDialog by remember { mutableStateOf(false) }
     var showClearStemsDialog by remember { mutableStateOf(false) }
+    var showAiLogsDialog by remember { mutableStateOf(false) }
 
     val pm = context.getSystemService(PowerManager::class.java)
     val ignoringBattery = pm.isIgnoringBatteryOptimizations(context.packageName)
@@ -432,27 +436,60 @@ fun SettingsScreen(
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         Row(
+                            modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
-                            Icon(
-                                Icons.Filled.AutoAwesome,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(18.dp),
-                            )
-                            Column {
-                                Text(
-                                    "Motores IA Offline (ONNX)",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.Bold,
-                                    color = MaterialTheme.colorScheme.primary,
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Icon(
+                                    Icons.Filled.AutoAwesome,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(18.dp),
                                 )
-                                Text(
-                                    "Se descargan una sola vez a tu teléfono. Jamás modifican tus archivos .flac.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
+                                Column {
+                                    Text(
+                                        "Motores IA Offline (ONNX)",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.primary,
+                                    )
+                                    Text(
+                                        "Se descargan una sola vez a tu teléfono. Jamás modifican tus archivos .flac.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                            Surface(
+                                onClick = { showAiLogsDialog = true },
+                                shape = RoundedCornerShape(10.dp),
+                                color = Color(0xFF0F1215),
+                                border = BorderStroke(1.dp, Color(0xFF1F2429)),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Text(
+                                        text = ">_",
+                                        fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        color = MaterialTheme.colorScheme.primary,
+                                    )
+                                    Text(
+                                        text = "Logs IA",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                    )
+                                }
                             }
                         }
 
@@ -763,6 +800,15 @@ fun SettingsScreen(
 
             Spacer(Modifier.height(12.dp))
         }
+    }
+
+    if (showAiLogsDialog) {
+        AiDiagnosticsConsoleDialog(
+            report = aiDiagnosticsReport,
+            isRunning = vocalSepState.running || forcedAlignState.running,
+            onClear = vm::clearAiDiagnostics,
+            onDismiss = { showAiLogsDialog = false },
+        )
     }
 
     if (showClearLyricsDialog) {

@@ -95,6 +95,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val stemCache = midj.aiModels.stemCache
     val vocalSeparation = midj.vocalSeparator.state
     val forcedAlignment = midj.forcedAligner.state
+    val aiDiagnosticsReport: StateFlow<String> = midj.aiDiagnostics.report
     val stemVocalGain: StateFlow<Float> = midj.stemMixer.vocalGain
     val activeStemTrackId: StateFlow<Long> = midj.stemMixer.activeStemTrackId
 
@@ -688,8 +689,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         midj.forcedAligner.cancel()
     }
 
+    fun clearAiDiagnostics() {
+        midj.aiDiagnostics.clear()
+    }
+
     /** Ejecuta Alineación Forzada CTC palabra por palabra sobre vocals.wav y actualiza la UI al instante. */
-    fun alignLyricsWithAi(trackId: Long) {
+    fun alignLyricsWithAi(
+        trackId: Long,
+        songTitle: String = "",
+        continueDiagnosticLog: Boolean = false,
+    ) {
         if (trackId <= 0L) return
         if (midj.vocalSeparator.state.value.running) {
             _events.tryEmit(UndoMessage("Espera a que termine la separación vocal antes de alinear con IA."))
@@ -705,6 +714,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
         midj.forcedAligner.alignSong(
             songId = trackId,
+            songTitle = songTitle,
+            continueDiagnosticLog = continueDiagnosticLog,
             onAligned = { enhancedLrc ->
                 viewModelScope.launch {
                     val parsed = com.midj.core.lyrics.LrcParser.parse(enhancedLrc)
@@ -774,7 +785,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         if (midj.aiModels.isModelReady(com.midj.app.ai.OnnxModelSlot.WORD_ALIGNER_CTC)) {
                             val hasLyrics = withContext(Dispatchers.IO) { midj.db.lyrics().get(track.id) != null }
                             if (hasLyrics) {
-                                alignLyricsWithAi(track.id)
+                                alignLyricsWithAi(
+                                    trackId = track.id,
+                                    songTitle = track.title,
+                                    continueDiagnosticLog = true,
+                                )
                             }
                         }
                     }

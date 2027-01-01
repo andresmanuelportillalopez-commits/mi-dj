@@ -174,4 +174,65 @@ class V16ForcedAlignmentTest {
         // 4. Al terminar palabra 2 (12.30 s): 100 %
         assertEquals(1.00f, KaraokeTimeline.computeTimedWordsSweepFraction(words, 12_300L), 0.001f)
     }
+
+    @Test fun trimWordBoundsByVocalEnergyRecortaSilenciosRespetaMinimo140msYEmiteMetricas() {
+        // 300 frames de 20 ms = 6,000 ms totales. Piso de silencio = 0.002f, voz activa = 0.18f.
+        val frameRms = FloatArray(300) { 0.002f }
+
+        // Palabra 1 estirada [1000..2600] (1600 ms), pero la voz real solo suena en [1400..2000] (frames 70..99)
+        for (f in 70 until 100) frameRms[f] = 0.18f
+
+        // Palabra 2 corta [2700..3300] (600 ms), pico vocal breve de solo 2 frames [2980..3020] (40 ms -> debe garantizar >= 140 ms)
+        frameRms[149] = 0.19f
+        frameRms[150] = 0.19f
+
+        // Palabra 3 sostenida muy larga [3400..7200] (aunque el RMS llega a 6000 ms, probamos alerta > 3500 ms)
+        // Extendemos el arreglo a 400 frames (8000 ms) para probar alerta > 3500 ms con claridad
+        val rms8s = FloatArray(400) { i -> if (i < frameRms.size) frameRms[i] else 0.002f }
+        for (f in 175 until 360) rms8s[f] = 0.16f // 3500..7200 ms = 3700 ms reales (> 3500 ms)
+
+        val rawWords = listOf(
+            TimedWord("estirada", startMs = 1_000L, endMs = 2_600L),
+            TimedWord("breve", startMs = 2_700L, endMs = 3_300L),
+            TimedWord("sostenida", startMs = 3_400L, endMs = 7_300L),
+        )
+
+        val result = CtcViterbiAligner.trimWordBoundsByVocalEnergy(
+            words = rawWords,
+            frameRms = rms8s,
+            frameDurationMs = 20.0,
+        )
+
+        assertEquals(3, result.words.size)
+
+        // 1. Palabra 1 recortada exactamente a [1400..2000] (1000 ms de silencio limpiados)
+        val w1 = result.words[0]
+        assertEquals(1_400L, w1.startMs)
+        assertEquals(2_000L, w1.endMs)
+
+        // 2. Palabra 2 respeta duración mínima segura >= 140 ms dentro de sus límites originales y sin solapar
+        val w2 = result.words[1]
+        assertTrue("Duración mínima >= 140 ms (fue ${w2.endMs - w2.startMs})", (w2.endMs - w2.startMs) >= 140L)
+        assertTrue("Sin invertir ni solapar w1", w2.startMs >= w1.endMs && w2.startMs < w2.endMs)
+        assertTrue("Centrada en el pico vocal ~3000 ms", w2.startMs <= 2_980L && w2.endMs >= 3_020L)
+
+        // 3. Palabra 3 se recorta a [3500..7200] (3700 ms) y dispara alerta > 3500 ms
+        val w3 = result.words[2]
+        assertEquals(3_500L, w3.startMs)
+        assertEquals(7_200L, w3.endMs)
+        assertTrue("Sin solapar w2", w3.startMs >= w2.endMs)
+
+        // 4. Métricas de diagnóstico exactas
+        val stats = result.stats
+        assertEquals(3, stats.trimmedWordsCount)
+        assertTrue("Debe haber limpiado > 1500 ms totales (fue ${stats.totalMsTrimmed})", stats.totalMsTrimmed > 1_500L)
+        assertTrue("noiseFloorRms bajo (~0.002)", stats.noiseFloorRms in 0.001f..0.005f)
+        assertTrue("thresholdRms por encima del piso y debajo de la voz", stats.thresholdRms > stats.noiseFloorRms && stats.thresholdRms < 0.16f)
+        assertEquals(1, stats.longWordAlerts.size)
+        assertTrue(stats.longWordAlerts[0].contains("sostenida"))
+        assertEquals(3, stats.firstSamples.size)
+        assertEquals(1_000L, stats.firstSamples[0].beforeStartMs)
+        assertEquals(1_400L, stats.firstSamples[0].afterStartMs)
+        assertEquals(600L, stats.firstSamples[0].finalDurationMs)
+    }
 }

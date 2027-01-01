@@ -1,6 +1,7 @@
 package com.midj.app
 
 import android.app.Application
+import com.midj.app.ai.AiDiagnosticsLogger
 import com.midj.app.ai.AiModelManager
 import com.midj.app.ai.ForcedLyricsAligner
 import com.midj.app.ai.VocalSeparatorEngine
@@ -25,8 +26,9 @@ class MiDjApp : Application() {
     val lyrics: LyricsRepository by lazy { LyricsRepository(this, db) }
     val runLog: AnalysisRunLog by lazy { AnalysisRunLog(this) }
     val aiModels: AiModelManager by lazy { AiModelManager(this) }
-    val vocalSeparator: VocalSeparatorEngine by lazy { VocalSeparatorEngine(this, aiModels) }
-    val forcedAligner: ForcedLyricsAligner by lazy { ForcedLyricsAligner(db, aiModels) }
+    val aiDiagnostics: AiDiagnosticsLogger by lazy { AiDiagnosticsLogger(this) }
+    val vocalSeparator: VocalSeparatorEngine by lazy { VocalSeparatorEngine(this, aiModels, aiDiagnostics) }
+    val forcedAligner: ForcedLyricsAligner by lazy { ForcedLyricsAligner(db, aiModels, aiDiagnostics) }
     val stemMixer: KaraokeStemMixAudioProcessor by lazy { KaraokeStemMixAudioProcessor() }
     val dspProcessor: DspAudioProcessor by lazy { DspAudioProcessor() }
     val equalizer: EqualizerController by lazy { EqualizerController(settings, dspProcessor) }

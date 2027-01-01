@@ -432,6 +432,7 @@ fun KaraokeStudioProView(
     onCancelSeparation: () -> Unit,
     onAlignWithAi: () -> Unit,
     onCancelAlignment: () -> Unit,
+    onOpenAiLogs: () -> Unit,
     onStemVocalGainChange: (Float) -> Unit,
 ) {
     val accent = LocalAccentColor.current
@@ -1035,6 +1036,40 @@ fun KaraokeStudioProView(
                                 color = if (ctcModelReady) accent else StudioMuted,
                                 maxLines = 1,
                                 modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp),
+                            )
+                        }
+                    }
+                }
+
+                // Botón discreto «>_ Logs IA» (visible en reposo y durante ejecución en vivo)
+                Surface(
+                    onClick = onOpenAiLogs,
+                    shape = RoundedCornerShape(10.dp),
+                    color = StudioCardBg,
+                    border = BorderStroke(
+                        1.dp,
+                        if (separatingThisTrack || aligningThisTrack) accent.copy(alpha = 0.65f) else StudioCardBorder,
+                    ),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            text = ">_",
+                            fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = accent,
+                        )
+                        if (!stemsReadyForTrack && !separatingThisTrack && !aligningThisTrack) {
+                            Text(
+                                text = "Logs IA",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = StudioMuted,
+                                maxLines = 1,
                             )
                         }
                     }
