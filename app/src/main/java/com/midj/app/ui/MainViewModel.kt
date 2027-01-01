@@ -88,6 +88,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     val player = PlayerConnection(app, viewModelScope)
     val equalizer = midj.equalizer
+    val audioTap = midj.audioTap
     val visualizerBars: StateFlow<FloatArray> = midj.visualizer.bars
     val runLogLines: StateFlow<List<String>> = midj.runLog.lines
 
@@ -623,6 +624,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun setKaraokeMicSensitivity(percent: Int) {
         viewModelScope.launch { midj.settings.setKaraokeMicSensitivity(percent) }
+    }
+
+    fun setKaraokeElasticSweep(enabled: Boolean) {
+        viewModelScope.launch { midj.settings.setKaraokeElasticSweep(enabled) }
+    }
+
+    fun setKaraokeBluetoothLatencyMs(ms: Int) {
+        viewModelScope.launch { midj.settings.setKaraokeBluetoothLatencyMs(ms) }
     }
 
     fun clearAllLyricsCache() {

@@ -8,6 +8,7 @@ import com.midj.app.data.SettingsRepository
 import com.midj.app.lyrics.LyricsRepository
 import com.midj.app.playback.DspAudioProcessor
 import com.midj.app.playback.EqualizerController
+import com.midj.app.playback.PulsarAudioTapProcessor
 import com.midj.app.playback.VisualizerAudioProcessor
 import com.midj.app.scan.LibraryScanner
 
@@ -21,5 +22,6 @@ class MiDjApp : Application() {
     val runLog: AnalysisRunLog by lazy { AnalysisRunLog(this) }
     val dspProcessor: DspAudioProcessor by lazy { DspAudioProcessor() }
     val equalizer: EqualizerController by lazy { EqualizerController(settings, dspProcessor) }
+    val audioTap: PulsarAudioTapProcessor by lazy { PulsarAudioTapProcessor(this) }
     val visualizer: VisualizerAudioProcessor by lazy { VisualizerAudioProcessor() }
 }

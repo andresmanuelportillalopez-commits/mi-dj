@@ -21,7 +21,12 @@ data class PitchDetectionResult(
     val tuningAccuracyPercent: Int?,
     /** Nivel RMS normalizado (`0f..1f`) para el VU meter. */
     val rms: Float,
+    /** Confianza de periodicidad YIN (`0f..1f`, derivada de `1 - CMNDF(tau)`). */
+    val confidence: Float = 0f,
 )
+
+/** Alias semántico para el comparador armónico v1.4. */
+typealias YinPitchResult = PitchDetectionResult
 
 /**
  * Detector de frecuencia fundamental (F0) por algoritmo YIN (de Cheveigné & Kawahara, 2002)
@@ -161,11 +166,12 @@ object YinPitchDetector {
             return silentResult(normalizedRms)
         }
 
-        // Paso 5: Conversión a nota musical (A4 = 440 Hz = MIDI 69), cents y precisión
+        // Paso 5: Conversión a nota musical (A4 = 440 Hz = MIDI 69), cents, precisión y confianza
         val midiFloat = (69.0 + 12.0 * (ln(freq / 440.0) / ln(2.0))).toFloat()
         val nearestMidi = midiFloat.roundToInt()
         val cents = ((midiFloat - nearestMidi) * 100f).coerceIn(-50f, 50f)
         val accuracy = ((1f - abs(cents) / 50f) * 100f).roundToInt().coerceIn(0, 100)
+        val confidence = (1f - cmndf[tauEstimate]).coerceIn(0f, 1f)
 
         return PitchDetectionResult(
             frequencyHz = freq,
@@ -175,6 +181,7 @@ object YinPitchDetector {
             centsOffset = cents,
             tuningAccuracyPercent = accuracy,
             rms = normalizedRms,
+            confidence = confidence,
         )
     }
 
@@ -204,5 +211,6 @@ object YinPitchDetector {
         centsOffset = 0f,
         tuningAccuracyPercent = null,
         rms = rms,
+        confidence = 0f,
     )
 }

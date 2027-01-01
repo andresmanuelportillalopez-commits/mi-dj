@@ -77,6 +77,9 @@ data class AppearanceSettings(
     val karaokeDefaultMode: KaraokeDefaultMode = KaraokeDefaultMode.READ,
     val karaokeKeepScreenOn: Boolean = true,
     val karaokeMicSensitivity: Int = 65,
+    // v1.4: Motor DSP unificado (barrido guiado por voz y compensación Bluetooth)
+    val karaokeElasticSweep: Boolean = true,
+    val karaokeBluetoothLatencyMs: Int = 160,
 )
 
 class SettingsRepository(private val context: Context) {
@@ -119,6 +122,9 @@ class SettingsRepository(private val context: Context) {
     private val kKaraokeMode = stringPreferencesKey("karaoke_default_mode")
     private val kKaraokeKeepScreenOn = booleanPreferencesKey("karaoke_keep_screen_on")
     private val kKaraokeMicSens = intPreferencesKey("karaoke_mic_sensitivity")
+    // v1.4: Motor DSP unificado Karaoke
+    private val kKaraokeElasticSweep = booleanPreferencesKey("karaoke_elastic_sweep")
+    private val kKaraokeBtLatencyMs = intPreferencesKey("karaoke_bt_latency_ms")
 
     val folderUri: Flow<String?> = context.dataStore.data.map { it[kFolder] }
 
@@ -179,7 +185,7 @@ class SettingsRepository(private val context: Context) {
         }
     }
 
-    // ---------- v1.1–v1.3: Apariencia, Acento, Notificación Media3 y Karaoke ----------
+    // ---------- v1.1–v1.4: Apariencia, Acento, Notificación Media3 y Karaoke DSP ----------
     val appearance: Flow<AppearanceSettings> = context.dataStore.data.map { p ->
         AppearanceSettings(
             coverStyle = CoverStyle.fromId(p[kCoverStyle]),
@@ -193,6 +199,8 @@ class SettingsRepository(private val context: Context) {
             karaokeDefaultMode = KaraokeDefaultMode.fromId(p[kKaraokeMode]),
             karaokeKeepScreenOn = p[kKaraokeKeepScreenOn] ?: true,
             karaokeMicSensitivity = (p[kKaraokeMicSens] ?: 65).coerceIn(0, 100),
+            karaokeElasticSweep = p[kKaraokeElasticSweep] ?: true,
+            karaokeBluetoothLatencyMs = (p[kKaraokeBtLatencyMs] ?: 160).coerceIn(0, 350),
         )
     }
 
@@ -282,6 +290,14 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setKaraokeMicSensitivity(percent: Int) {
         context.dataStore.edit { it[kKaraokeMicSens] = percent.coerceIn(0, 100) }
+    }
+
+    suspend fun setKaraokeElasticSweep(enabled: Boolean) {
+        context.dataStore.edit { it[kKaraokeElasticSweep] = enabled }
+    }
+
+    suspend fun setKaraokeBluetoothLatencyMs(ms: Int) {
+        context.dataStore.edit { it[kKaraokeBtLatencyMs] = ms.coerceIn(0, 350) }
     }
 
     // ---------- IA y MusicBrainz ----------

@@ -98,6 +98,8 @@ import com.midj.app.data.KaraokeDefaultMode
 import com.midj.app.lyrics.LyricsResolution
 import com.midj.app.lyrics.VocalPitchMonitor
 import com.midj.app.ui.theme.LocalAccentColor
+import com.midj.core.audio.AutoSyncEstimator
+import com.midj.core.audio.ElasticSweepCalculator
 import com.midj.core.lyrics.KaraokeTimeline
 import com.midj.core.lyrics.KaraokeTimelineState
 import com.midj.core.lyrics.LrcLine
@@ -145,12 +147,24 @@ fun LyricsScreen(
         }
     }
 
-    // Monitor vocal YIN (protegido para Bluetooth A2DP) — liberado siempre al salir o cambiar a Lectura
-    val pitchMonitor = remember(context) { VocalPitchMonitor(context.applicationContext) }
+    // Activa el tap DSP de ExoPlayer SOLO mientras LyricsScreen está abierto (0 % CPU en segundo plano)
+    DisposableEffect(vm.audioTap) {
+        vm.audioTap.setTapEnabled(true)
+        onDispose { vm.audioTap.setTapEnabled(false) }
+    }
+    val songAudio by vm.audioTap.snapshot.collectAsState()
+
+    // Monitor vocal YIN + Comparador Armónico (protegido para Bluetooth A2DP) — liberado al salir o cambiar a Lectura
+    val pitchMonitor = remember(context, vm.audioTap) {
+        VocalPitchMonitor(context.applicationContext, vm.audioTap)
+    }
     val tunerState by pitchMonitor.state.collectAsState()
 
     LaunchedEffect(appearance.karaokeMicSensitivity) {
         pitchMonitor.updateSensitivity(appearance.karaokeMicSensitivity)
+    }
+    LaunchedEffect(appearance.karaokeBluetoothLatencyMs) {
+        pitchMonitor.updateBluetoothLatencyMs(appearance.karaokeBluetoothLatencyMs)
     }
     LaunchedEffect(isStudioMode) {
         if (!isStudioMode && tunerState.isActive) {
@@ -166,7 +180,7 @@ fun LyricsScreen(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (granted) {
-            pitchMonitor.start(scope, appearance.karaokeMicSensitivity)
+            pitchMonitor.start(scope, appearance.karaokeMicSensitivity, appearance.karaokeBluetoothLatencyMs)
         }
     }
 
@@ -180,7 +194,7 @@ fun LyricsScreen(
             Manifest.permission.RECORD_AUDIO,
         ) == PackageManager.PERMISSION_GRANTED
         if (granted) {
-            pitchMonitor.start(scope, appearance.karaokeMicSensitivity)
+            pitchMonitor.start(scope, appearance.karaokeMicSensitivity, appearance.karaokeBluetoothLatencyMs)
         } else {
             micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
         }
@@ -210,6 +224,69 @@ fun LyricsScreen(
     val readyResolution = ui.resolution as? LyricsResolution.Ready
     val currentOffsetMs = readyResolution?.offsetMs ?: 0L
 
+    // Calculadores DSP de barrido elástico y sugerencia opcional de auto-sincronía por correlación cruzada
+    val elasticSweep = remember(currentTrackId) { ElasticSweepCalculator() }
+    val autoSyncEstimator = remember(currentTrackId) { AutoSyncEstimator() }
+    var autoSyncDeltaMs by remember(currentTrackId, currentOffsetMs) { mutableStateOf<Long?>(null) }
+
+    val syncedLines = if (readyResolution != null && readyResolution.parsed.isSynced) {
+        readyResolution.parsed.lines
+    } else {
+        emptyList()
+    }
+
+    val timeline = remember(syncedLines, positionMs, playerState.durationMs, currentOffsetMs) {
+        KaraokeTimeline.compute(
+            lines = syncedLines,
+            positionMs = positionMs,
+            trackDurationMs = playerState.durationMs,
+            offsetMs = currentOffsetMs,
+        )
+    }
+
+    val effectiveSweepFraction = remember(
+        timeline.activeIndex,
+        timeline.sweepFraction,
+        positionMs,
+        songAudio.vocalActivity,
+        songAudio.isActive,
+        appearance.karaokeElasticSweep,
+        playerState.isPlaying,
+    ) {
+        val lineDurationMs = (timeline.phraseElapsedMs + timeline.phraseRemainingMs).coerceAtLeast(300L)
+        val useElastic = appearance.karaokeElasticSweep && songAudio.isActive && playerState.isPlaying
+        elasticSweep.update(
+            lineIndex = timeline.activeIndex,
+            baseFraction = timeline.sweepFraction,
+            positionMs = positionMs,
+            lineDurationMs = lineDurationMs,
+            vocalActivity = songAudio.vocalActivity,
+            enabled = useElastic,
+        )
+    }
+
+    // Observa VAD vs calendario LRC para sugerir auto-sincronía tras >= 10 s si |delta| >= 300 ms
+    LaunchedEffect(positionMs, songAudio.timestampMs, playerState.isPlaying, currentTrackId, currentOffsetMs) {
+        if (playerState.isPlaying && songAudio.isActive && syncedLines.isNotEmpty() && currentTrackId > 0L) {
+            val suggestion = autoSyncEstimator.observe(
+                trackId = currentTrackId,
+                positionMs = positionMs,
+                vocalActivity = songAudio.vocalActivity,
+                lines = syncedLines,
+                currentOffsetMs = currentOffsetMs,
+                trackDurationMs = playerState.durationMs,
+            )
+            autoSyncDeltaMs = suggestion?.suggestedDeltaMs
+        }
+    }
+
+    fun applyAutoSync(deltaMs: Long) {
+        if (currentTrackId <= 0L) return
+        vm.setLyricsOffset(currentTrackId, currentOffsetMs + deltaMs)
+        autoSyncDeltaMs = null
+        autoSyncEstimator.reset()
+    }
+
     // Si estamos en Modo Estudio Pro y no está abierto el selector de búsqueda ni cargando
     val showStudioLayout = isStudioMode &&
         currentTrackId > 0L &&
@@ -219,15 +296,6 @@ fun LyricsScreen(
         !readyResolution.parsed.instrumental
 
     if (showStudioLayout && readyResolution != null) {
-        val timeline = remember(readyResolution.parsed.lines, positionMs, playerState.durationMs, currentOffsetMs) {
-            KaraokeTimeline.compute(
-                lines = readyResolution.parsed.lines,
-                positionMs = positionMs,
-                trackDurationMs = playerState.durationMs,
-                offsetMs = currentOffsetMs,
-            )
-        }
-
         KaraokeStudioProView(
             trackId = currentTrackId,
             title = playerState.title,
@@ -235,7 +303,9 @@ fun LyricsScreen(
             artworkUri = playerState.artworkUri,
             parsed = readyResolution.parsed,
             timeline = timeline,
+            sweepFraction = effectiveSweepFraction,
             offsetMs = currentOffsetMs,
+            autoSyncDeltaMs = autoSyncDeltaMs,
             positionMs = positionMs,
             durationMs = playerState.durationMs,
             isPlaying = playerState.isPlaying,
@@ -265,6 +335,7 @@ fun LyricsScreen(
             onToggleMic = ::toggleStudioMic,
             onAdjustOffset = { delta -> vm.adjustLyricsOffset(currentTrackId, delta) },
             onResetOffset = { vm.setLyricsOffset(currentTrackId, 0L) },
+            onApplyAutoSync = ::applyAutoSync,
         )
     } else {
         // ==================== MODO LECTURA PULIDO / ESTADOS AUXILIARES ====================
@@ -338,13 +409,35 @@ fun LyricsScreen(
                             onSelectStudio = { isStudioMode = it },
                         )
                         if (readyResolution.parsed.isSynced) {
-                            CompactSyncOffsetBar(
-                                offsetMs = currentOffsetMs,
-                                accentColor = accentColor,
-                                onMinus = { vm.adjustLyricsOffset(currentTrackId, -500L) },
-                                onReset = { vm.setLyricsOffset(currentTrackId, 0L) },
-                                onPlus = { vm.adjustLyricsOffset(currentTrackId, 500L) },
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                if (autoSyncDeltaMs != null) {
+                                    val compactAuto = formatOffsetSeconds(autoSyncDeltaMs!!).replace(" ", "")
+                                    Surface(
+                                        onClick = { applyAutoSync(autoSyncDeltaMs!!) },
+                                        shape = RoundedCornerShape(14.dp),
+                                        color = accentColor.copy(alpha = 0.16f),
+                                        border = BorderStroke(1.dp, accentColor.copy(alpha = 0.70f)),
+                                    ) {
+                                        Text(
+                                            text = "Auto: $compactAuto",
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = accentColor,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                        )
+                                    }
+                                }
+                                CompactSyncOffsetBar(
+                                    offsetMs = currentOffsetMs,
+                                    accentColor = accentColor,
+                                    onMinus = { vm.adjustLyricsOffset(currentTrackId, -500L) },
+                                    onReset = { vm.setLyricsOffset(currentTrackId, 0L) },
+                                    onPlus = { vm.adjustLyricsOffset(currentTrackId, 500L) },
+                                )
+                            }
                         }
                     }
                 }
@@ -403,17 +496,10 @@ fun LyricsScreen(
                                     )
                                 }
                                 parsed.isSynced -> {
-                                    val timeline = remember(parsed.lines, positionMs, playerState.durationMs, currentOffsetMs) {
-                                        KaraokeTimeline.compute(
-                                            lines = parsed.lines,
-                                            positionMs = positionMs,
-                                            trackDurationMs = playerState.durationMs,
-                                            offsetMs = currentOffsetMs,
-                                        )
-                                    }
                                     PolishedReadingSyncedView(
                                         lines = parsed.lines,
                                         timeline = timeline,
+                                        sweepFraction = effectiveSweepFraction,
                                         offsetMs = currentOffsetMs,
                                         isPlaying = playerState.isPlaying,
                                         accentColor = accentColor,
@@ -588,6 +674,7 @@ private fun CompactSyncOffsetBar(
 private fun PolishedReadingSyncedView(
     lines: List<LrcLine>,
     timeline: KaraokeTimelineState,
+    sweepFraction: Float,
     offsetMs: Long,
     isPlaying: Boolean,
     accentColor: Color,
@@ -689,7 +776,7 @@ private fun PolishedReadingSyncedView(
                                         if (!isBlankLine) {
                                             KaraokeSweepText(
                                                 text = line.text,
-                                                sweepFraction = timeline.sweepFraction,
+                                                sweepFraction = sweepFraction,
                                                 accentColor = accentColor,
                                                 fontSize = 21.sp,
                                                 lineHeight = 29.sp,
@@ -706,7 +793,7 @@ private fun PolishedReadingSyncedView(
                                 isActive -> {
                                     KaraokeSweepText(
                                         text = line.text,
-                                        sweepFraction = timeline.sweepFraction,
+                                        sweepFraction = sweepFraction,
                                         accentColor = accentColor,
                                         fontSize = 21.sp,
                                         lineHeight = 29.sp,

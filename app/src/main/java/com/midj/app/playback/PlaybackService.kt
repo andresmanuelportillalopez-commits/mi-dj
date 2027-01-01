@@ -76,8 +76,8 @@ class PlaybackService : MediaSessionService() {
             ): AudioSink = DefaultAudioSink.Builder(context)
                 .setEnableFloatOutput(enableFloatOutput)
                 .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
-                // DSP 32-bit Float ANTES del Visualizador para que las barras reaccionen al audio ecualizado
-                .setAudioProcessors(arrayOf(app.dspProcessor, app.visualizer))
+                // Tap DSP no bloqueante (0% CPU si Karaoke está cerrado) → DSP 32-bit Float → Visualizador
+                .setAudioProcessors(arrayOf(app.audioTap, app.dspProcessor, app.visualizer))
                 .build()
         }
 

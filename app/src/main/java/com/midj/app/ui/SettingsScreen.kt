@@ -371,6 +371,44 @@ fun SettingsScreen(
 
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
+                SettingsSwitchRow(
+                    title = "Barrido guiado por voz (DSP)",
+                    subtitle = "Modula el barrido del verso en tiempo real según la actividad vocal de la canción (100 % sin conexión).",
+                    checked = appearance.karaokeElasticSweep,
+                    onCheckedChange = vm::setKaraokeElasticSweep,
+                )
+
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("Compensación Bluetooth (ms)", style = MaterialTheme.typography.bodyLarge)
+                        Text(
+                            "${appearance.karaokeBluetoothLatencyMs} ms",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                    Text(
+                        "Retraso compensado automáticamente al comparar tu afinación usando audífonos Bluetooth A2DP.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Slider(
+                        value = appearance.karaokeBluetoothLatencyMs.toFloat(),
+                        onValueChange = { raw ->
+                            val snapped = ((raw / 5f).roundToInt() * 5).coerceIn(0, 350)
+                            vm.setKaraokeBluetoothLatencyMs(snapped)
+                        },
+                        valueRange = 0f..350f,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
                 Text(
                     if (lyricsCacheCount == 0) "No hay letras guardadas en caché local."
                     else "Letras guardadas en caché local: $lyricsCacheCount (disponibles sin internet).",

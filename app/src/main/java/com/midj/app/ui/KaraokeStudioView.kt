@@ -96,6 +96,7 @@ import androidx.media3.common.Player
 import com.midj.app.R
 import com.midj.app.lyrics.VocalTunerState
 import com.midj.app.ui.theme.LocalAccentColor
+import com.midj.core.audio.HarmonicMatchState
 import com.midj.core.lyrics.KaraokeTimeline
 import com.midj.core.lyrics.KaraokeTimelineState
 import com.midj.core.lyrics.LrcLine
@@ -111,6 +112,8 @@ private val StudioCardBg = Color(0xFF0F1215)
 private val StudioCardBorder = Color(0xFF1F2429)
 private val StudioMuted = Color(0xFF9CA3AF)
 private val StudioSubMuted = Color(0xFF8E959B)
+private val StudioBreakColor = Color(0xFFFF5A5F)
+private val StudioNearColor = Color(0xFFFFB300)
 
 /**
  * Texto karaoke con barrido secuencial renglón por renglón usando `TextLayoutResult` (`onTextLayout`).
@@ -254,7 +257,9 @@ fun KaraokeStudioProView(
     artworkUri: Uri?,
     parsed: ParsedLyrics,
     timeline: KaraokeTimelineState,
+    sweepFraction: Float,
     offsetMs: Long,
+    autoSyncDeltaMs: Long?,
     positionMs: Long,
     durationMs: Long,
     isPlaying: Boolean,
@@ -278,6 +283,7 @@ fun KaraokeStudioProView(
     onToggleMic: () -> Unit,
     onAdjustOffset: (Long) -> Unit,
     onResetOffset: () -> Unit,
+    onApplyAutoSync: (Long) -> Unit,
 ) {
     val accent = LocalAccentColor.current
     val waveformBars = remember(trackId, durationMs) {
@@ -497,7 +503,7 @@ fun KaraokeStudioProView(
                     } else {
                         KaraokeSweepText(
                             text = currLine.text,
-                            sweepFraction = timeline.sweepFraction,
+                            sweepFraction = sweepFraction,
                             accentColor = accent,
                             fontSize = 23.sp,
                             lineHeight = 30.sp,
@@ -745,18 +751,20 @@ fun KaraokeStudioProView(
         }
 
         // ====================================================================
-        // BLOQUE 8: Panel de Afinador Vocal en Vivo (74.dp, #0F1215, 14.dp, borde #1F2429)
+        // BLOQUE 8: Panel de Afinador Vocal en Vivo (78.dp, #0F1215, 14.dp, borde #1F2429)
         // ====================================================================
         VocalTunerPanel(
             tuner = tuner,
             offsetMs = offsetMs,
+            autoSyncDeltaMs = autoSyncDeltaMs,
             accentColor = accent,
             onToggleMic = onToggleMic,
             onAdjustOffset = onAdjustOffset,
             onResetOffset = onResetOffset,
+            onApplyAutoSync = onApplyAutoSync,
             modifier = Modifier
                 .fillMaxWidth()
-                .height(74.dp),
+                .height(78.dp),
         )
 
         // ====================================================================
@@ -1136,10 +1144,12 @@ private fun SlimAccentSlider(
 private fun VocalTunerPanel(
     tuner: VocalTunerState,
     offsetMs: Long,
+    autoSyncDeltaMs: Long?,
     accentColor: Color,
     onToggleMic: () -> Unit,
     onAdjustOffset: (Long) -> Unit,
     onResetOffset: () -> Unit,
+    onApplyAutoSync: (Long) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var showSyncMenu by remember { mutableStateOf(false) }
@@ -1153,11 +1163,11 @@ private fun VocalTunerPanel(
         Row(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = 10.dp, vertical = 7.dp),
+                .padding(horizontal = 10.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            // Izquierda (weight 1.25f): Mini gráfica de línea (~3s) + "TONO: G3"
+            // Izquierda (weight 1.25f): Mini gráfica de línea (~3s) con marcadores de quiebre + "TONO: G3" + insignia "Quiebre"
             Column(
                 modifier = Modifier
                     .weight(1.25f)
@@ -1166,65 +1176,142 @@ private fun VocalTunerPanel(
             ) {
                 PitchHistoryMiniGraph(
                     history = tuner.pitchHistory,
+                    breakHistory = tuner.breakHistory,
                     accentColor = accentColor,
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f),
                 )
-                Text(
-                    text = "TONO: ${tuner.noteName ?: "--"}",
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = if (tuner.noteName != null) Color.White else StudioMuted,
-                    maxLines = 1,
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = "TONO: ${tuner.noteName ?: "--"}",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (tuner.noteName != null) Color.White else StudioMuted,
+                        maxLines = 1,
+                    )
+                    if (tuner.vocalBreakBadgeActive) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(4.dp))
+                                .background(StudioBreakColor.copy(alpha = 0.22f))
+                                .border(0.75.dp, StudioBreakColor, RoundedCornerShape(4.dp))
+                                .padding(horizontal = 4.dp, vertical = 1.dp),
+                        ) {
+                            Text(
+                                text = "Quiebre",
+                                fontSize = 8.sp,
+                                lineHeight = 9.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = StudioBreakColor,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
             }
 
-            // Centro-izquierda (weight 0.85f): AFINACIÓN
+            // Centro-izquierda (weight 0.85f): AFINACIÓN armónica real + estado discreto ("En tono" / "Ajustar")
             Column(
                 modifier = Modifier.weight(0.85f),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Center,
             ) {
                 Text("AFINACIÓN", fontSize = 9.sp, color = StudioMuted, maxLines = 1)
+                val accColor = when (tuner.matchState) {
+                    HarmonicMatchState.EN_TONO -> accentColor
+                    HarmonicMatchState.CERCA -> StudioNearColor
+                    HarmonicMatchState.DESAFINADO -> StudioBreakColor
+                    HarmonicMatchState.SILENCIO -> accentColor
+                }
                 Text(
                     text = tuner.tuningAccuracyPercent?.let { "$it%" } ?: "--",
                     style = TextStyle(
                         fontSize = 17.sp,
+                        lineHeight = 18.sp,
                         fontWeight = FontWeight.Bold,
-                        color = accentColor,
+                        color = accColor,
                         fontFeatureSettings = "tnum",
                     ),
                     maxLines = 1,
                 )
+                val statusLabel = when (tuner.matchState) {
+                    HarmonicMatchState.EN_TONO -> "En tono"
+                    HarmonicMatchState.CERCA, HarmonicMatchState.DESAFINADO -> "Ajustar"
+                    HarmonicMatchState.SILENCIO -> ""
+                }
+                if (statusLabel.isNotEmpty()) {
+                    Text(
+                        text = statusLabel,
+                        fontSize = 8.sp,
+                        lineHeight = 9.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = accColor.copy(alpha = 0.90f),
+                        maxLines = 1,
+                    )
+                }
             }
 
-            // Centro-derecha (weight 0.85f): SINCRONÍA (tocar abre menú rápido -0.5s / 0.0s / +0.5s)
+            // Centro-derecha (weight 0.85f): SINCRONÍA + chip discreto "Auto: +0.5s" si hay sugerencia clara
             Box(
                 modifier = Modifier
                     .weight(0.85f)
                     .clip(RoundedCornerShape(8.dp))
                     .clickable { showSyncMenu = true }
-                    .padding(vertical = 4.dp),
+                    .padding(vertical = 2.dp),
                 contentAlignment = Alignment.Center,
             ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(1.dp),
+                ) {
                     Text("SINCRONÍA", fontSize = 9.sp, color = StudioMuted, maxLines = 1)
                     Text(
                         text = formatOffsetSeconds(offsetMs),
                         style = TextStyle(
                             fontSize = 15.sp,
+                            lineHeight = 16.sp,
                             fontWeight = FontWeight.Bold,
                             color = Color.White,
                             fontFeatureSettings = "tnum",
                         ),
                         maxLines = 1,
                     )
+                    if (autoSyncDeltaMs != null) {
+                        val compactAuto = formatOffsetSeconds(autoSyncDeltaMs).replace(" ", "")
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(accentColor.copy(alpha = 0.18f))
+                                .border(0.75.dp, accentColor.copy(alpha = 0.75f), RoundedCornerShape(6.dp))
+                                .clickable { onApplyAutoSync(autoSyncDeltaMs) }
+                                .padding(horizontal = 4.dp, vertical = 1.dp),
+                        ) {
+                            Text(
+                                text = "Auto: $compactAuto",
+                                fontSize = 8.sp,
+                                lineHeight = 9.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = accentColor,
+                                maxLines = 1,
+                            )
+                        }
+                    }
                 }
                 DropdownMenu(
                     expanded = showSyncMenu,
                     onDismissRequest = { showSyncMenu = false },
                 ) {
+                    if (autoSyncDeltaMs != null) {
+                        DropdownMenuItem(
+                            text = { Text("Aplicar Auto (${formatOffsetSeconds(autoSyncDeltaMs)})", color = accentColor) },
+                            onClick = { onApplyAutoSync(autoSyncDeltaMs); showSyncMenu = false },
+                        )
+                    }
                     DropdownMenuItem(
                         text = { Text("−0.5 s (retrasar letra)") },
                         onClick = { onAdjustOffset(-500L) },
@@ -1278,6 +1365,7 @@ private fun VocalTunerPanel(
 @Composable
 private fun PitchHistoryMiniGraph(
     history: List<Float?>,
+    breakHistory: List<Boolean>,
     accentColor: Color,
     modifier: Modifier = Modifier,
 ) {
@@ -1329,6 +1417,33 @@ private fun PitchHistoryMiniGraph(
             color = accentColor,
             style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
         )
+
+        // Marcadores de quiebre vocal ("Gallo") en color coral/rojo (#FF5A5F)
+        val dotRadius = 3.2.dp.toPx()
+        val haloRadius = 5.5.dp.toPx()
+        for (i in history.indices) {
+            if (breakHistory.getOrNull(i) != true) continue
+            val m = history[i] ?: continue
+            val x = i * stepX
+            val normY = ((m - minMidi) / span).coerceIn(0f, 1f)
+            val y = size.height - normY * (size.height - 4f) - 2f
+            drawLine(
+                color = StudioBreakColor.copy(alpha = 0.65f),
+                start = Offset(x, (y - 6.dp.toPx()).coerceAtLeast(1f)),
+                end = Offset(x, (y + 6.dp.toPx()).coerceAtMost(size.height - 1f)),
+                strokeWidth = 1.5.dp.toPx(),
+            )
+            drawCircle(
+                color = StudioBreakColor.copy(alpha = 0.30f),
+                radius = haloRadius,
+                center = Offset(x, y),
+            )
+            drawCircle(
+                color = StudioBreakColor,
+                radius = dotRadius,
+                center = Offset(x, y),
+            )
+        }
     }
 }
 
