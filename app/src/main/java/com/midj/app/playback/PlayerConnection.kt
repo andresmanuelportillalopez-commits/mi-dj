@@ -151,14 +151,34 @@ class PlayerConnection(private val context: Context, scope: CoroutineScope) {
     }
 
     /** Alterna entre la pista original y el flujo dual sincronizado de stems en el mismo segundo. */
-    fun setKaraokeStemMode(trackId: Long, enabled: Boolean) {
+    fun setKaraokeStemMode(
+        trackId: Long,
+        enabled: Boolean,
+        vocalGain: Float? = null,
+        instrumentalGain: Float? = null,
+    ) {
         val c = controller ?: return
         val args = Bundle().apply {
             putLong(PlaybackService.EXTRA_TRACK_ID, trackId)
             putBoolean(PlaybackService.EXTRA_STEM_ENABLED, enabled)
+            if (vocalGain != null) putFloat(PlaybackService.EXTRA_VOCAL_GAIN, vocalGain.coerceIn(0f, 1f))
+            if (instrumentalGain != null) putFloat(PlaybackService.EXTRA_INSTRUMENTAL_GAIN, instrumentalGain.coerceIn(0f, 1f))
         }
         c.sendCustomCommand(
             SessionCommand(PlaybackService.ACTION_SET_KARAOKE_STEM_MODE, Bundle.EMPTY),
+            args,
+        )
+    }
+
+    /** Actualiza en vivo las ganancias independientes de voz e instrumental (`0f..1f`). */
+    fun setKaraokeStemMix(vocalGain: Float, instrumentalGain: Float) {
+        val c = controller ?: return
+        val args = Bundle().apply {
+            putFloat(PlaybackService.EXTRA_VOCAL_GAIN, vocalGain.coerceIn(0f, 1f))
+            putFloat(PlaybackService.EXTRA_INSTRUMENTAL_GAIN, instrumentalGain.coerceIn(0f, 1f))
+        }
+        c.sendCustomCommand(
+            SessionCommand(PlaybackService.ACTION_SET_KARAOKE_STEM_MIX, Bundle.EMPTY),
             args,
         )
     }

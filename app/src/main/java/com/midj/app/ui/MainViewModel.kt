@@ -97,6 +97,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val forcedAlignment = midj.forcedAligner.state
     val aiDiagnosticsReport: StateFlow<String> = midj.aiDiagnostics.report
     val stemVocalGain: StateFlow<Float> = midj.stemMixer.vocalGain
+    val stemInstrumentalGain: StateFlow<Float> = midj.stemMixer.instrumentalGain
     val activeStemTrackId: StateFlow<Long> = midj.stemMixer.activeStemTrackId
 
     val folderUri: StateFlow<String?> = midj.settings.folderUri
@@ -104,6 +105,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     val aiSettings: StateFlow<AiSettings> = midj.settings.ai
         .stateIn(viewModelScope, SharingStarted.Eagerly, AiSettings())
+
+    val offlineAiSettings: StateFlow<com.midj.app.data.OfflineAiSettings> = midj.settings.offlineAi
+        .stateIn(viewModelScope, SharingStarted.Eagerly, com.midj.app.data.OfflineAiSettings())
 
     val appearance: StateFlow<AppearanceSettings> = midj.settings.appearance
         .stateIn(viewModelScope, SharingStarted.Eagerly, AppearanceSettings())
@@ -677,8 +681,49 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun setStemVocalGain(gain: Float) {
-        midj.stemMixer.setVocalGain(gain)
+    fun setSeparationProfile(profile: com.midj.app.data.SeparationProfile) {
+        viewModelScope.launch { midj.settings.setSeparationProfile(profile) }
+    }
+
+    fun setOnnxAccelerator(mode: com.midj.app.data.OnnxAcceleratorMode) {
+        viewModelScope.launch { midj.settings.setOnnxAccelerator(mode) }
+    }
+
+    fun setAutoSyncLyricsOnPrepare(enabled: Boolean) {
+        viewModelScope.launch { midj.settings.setAutoSyncLyricsOnPrepare(enabled) }
+    }
+
+    fun setStemVocalGain(trackId: Long, gain: Float) {
+        val vg = gain.coerceIn(0f, 1f)
+        val ig = midj.stemMixer.instrumentalGain.value
+        midj.stemMixer.setVocalGain(vg)
+        if (trackId > 0L && midj.stemMixer.activeStemTrackId.value != trackId && midj.aiModels.hasReadyStems(trackId)) {
+            player.setKaraokeStemMode(trackId, enabled = true, vocalGain = vg, instrumentalGain = ig)
+        } else {
+            player.setKaraokeStemMix(vocalGain = vg, instrumentalGain = ig)
+        }
+    }
+
+    fun setStemInstrumentalGain(trackId: Long, gain: Float) {
+        val ig = gain.coerceIn(0f, 1f)
+        val vg = midj.stemMixer.vocalGain.value
+        midj.stemMixer.setInstrumentalGain(ig)
+        if (trackId > 0L && midj.stemMixer.activeStemTrackId.value != trackId && midj.aiModels.hasReadyStems(trackId)) {
+            player.setKaraokeStemMode(trackId, enabled = true, vocalGain = vg, instrumentalGain = ig)
+        } else {
+            player.setKaraokeStemMix(vocalGain = vg, instrumentalGain = ig)
+        }
+    }
+
+    fun applyStemMixPreset(trackId: Long, preset: com.midj.core.audio.StemMixPreset) {
+        val vg = preset.vocalGain
+        val ig = preset.instrumentalGain
+        midj.stemMixer.setStemMix(vocalGain = vg, instrumentalGain = ig)
+        if (trackId > 0L && midj.stemMixer.activeStemTrackId.value != trackId && midj.aiModels.hasReadyStems(trackId)) {
+            player.setKaraokeStemMode(trackId, enabled = true, vocalGain = vg, instrumentalGain = ig)
+        } else {
+            player.setKaraokeStemMix(vocalGain = vg, instrumentalGain = ig)
+        }
     }
 
     fun cancelVocalSeparation() {
@@ -744,8 +789,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      *  - Si ya está activo en stems, vuelve al archivo original.
      *  - Si los stems están listos en caché, cambia al flujo dual sincronizado al instante.
      *  - Si no existen stems aún y el modelo está descargado, inicia la separación en segundo plano,
-     *    activa el flujo dual al terminar y, si el Alineador CTC está descargado, alinea palabra
-     *    por palabra automáticamente.
+     *    activa el flujo dual al terminar y, si «Auto-sincronizar letra al preparar pista» está activo
+     *    y el Alineador CTC está descargado, alinea palabra por palabra automáticamente.
      */
     fun toggleOrPrepareKaraokeStems(trackId: Long) {
         if (trackId <= 0L) return
@@ -754,8 +799,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         if (midj.aiModels.hasReadyStems(trackId)) {
-            midj.stemMixer.setVocalGain(0f)
-            player.setKaraokeStemMode(trackId, enabled = true)
+            midj.stemMixer.setStemMix(vocalGain = 0f, instrumentalGain = 1f)
+            player.setKaraokeStemMode(trackId, enabled = true, vocalGain = 0f, instrumentalGain = 1f)
             return
         }
         if (!midj.aiModels.isModelReady(com.midj.app.ai.OnnxModelSlot.VOCAL_SEPARATOR)) {
@@ -776,13 +821,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         val playingId = player.state.value.queue
                             .getOrNull(player.state.value.currentIndex)?.mediaId?.toLongOrNull()
                         if (playingId == track.id) {
-                            midj.stemMixer.setVocalGain(0f)
-                            player.setKaraokeStemMode(track.id, enabled = true)
+                            midj.stemMixer.setStemMix(vocalGain = 0f, instrumentalGain = 1f)
+                            player.setKaraokeStemMode(track.id, enabled = true, vocalGain = 0f, instrumentalGain = 1f)
                         }
                         _events.tryEmit(UndoMessage("Pista Karaoke lista para «${track.title}»."))
 
-                        // Flujo automático integrado: si el alineador CTC está listo y hay letra, alinear al instante
-                        if (midj.aiModels.isModelReady(com.midj.app.ai.OnnxModelSlot.WORD_ALIGNER_CTC)) {
+                        // Flujo automático integrado: respeta la preferencia «Auto-sincronizar letra al preparar pista»
+                        val autoSync = midj.settings.offlineAiNow().autoSyncLyricsOnPrepare
+                        if (autoSync && midj.aiModels.isModelReady(com.midj.app.ai.OnnxModelSlot.WORD_ALIGNER_CTC)) {
                             val hasLyrics = withContext(Dispatchers.IO) { midj.db.lyrics().get(track.id) != null }
                             if (hasLyrics) {
                                 alignLyricsWithAi(

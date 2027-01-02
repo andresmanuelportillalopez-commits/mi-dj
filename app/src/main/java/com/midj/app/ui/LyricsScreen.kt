@@ -139,6 +139,7 @@ fun LyricsScreen(
     val alignmentState by vm.forcedAlignment.collectAsState()
     val aiDiagnosticsReport by vm.aiDiagnosticsReport.collectAsState()
     val stemVocalGain by vm.stemVocalGain.collectAsState()
+    val stemInstrumentalGain by vm.stemInstrumentalGain.collectAsState()
     val activeStemTrackId by vm.activeStemTrackId.collectAsState()
     val accentColor = LocalAccentColor.current
     val context = LocalContext.current
@@ -349,6 +350,7 @@ fun LyricsScreen(
             stemsReadyForTrack = stemsReadyForTrack,
             isStemModeActive = isStemModeActive,
             stemVocalGain = stemVocalGain,
+            stemInstrumentalGain = stemInstrumentalGain,
             separationState = separationState,
             alignmentState = alignmentState,
             onBack = onBack,
@@ -389,7 +391,9 @@ fun LyricsScreen(
             },
             onCancelAlignment = vm::cancelForcedAlignment,
             onOpenAiLogs = { showAiLogsDialog = true },
-            onStemVocalGainChange = vm::setStemVocalGain,
+            onStemVocalGainChange = { gain -> vm.setStemVocalGain(currentTrackId, gain) },
+            onStemInstrumentalGainChange = { gain -> vm.setStemInstrumentalGain(currentTrackId, gain) },
+            onApplyStemMixPreset = { preset -> vm.applyStemMixPreset(currentTrackId, preset) },
         )
     } else {
         // ==================== MODO LECTURA PULIDO / ESTADOS AUXILIARES ====================

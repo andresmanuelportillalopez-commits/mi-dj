@@ -196,10 +196,9 @@ fun AiDiagnosticsConsoleDialog(
                         "Aún no hay diagnóstico de IA guardado.\n\n" +
                             "Pulsa «Preparar pista (IA)» o «Sincronizar con IA» en Modo Estudio " +
                             "para auditar en vivo:\n" +
-                            "  • Execution Provider activo (NNAPI / XNNPACK / 4 hilos)\n" +
-                            "  • Velocidad real (ms/bloque y xRT) y uso de RAM JVM\n" +
-                            "  • Salud del modelo CTC (% <blank>, rango cubierto)\n" +
-                            "  • Recorte por energía vocal RMS y muestra de palabras"
+                            "  • UVR-MDX-NET: tensores IO, latencia min/prom/max, xRT y balance RMS voz vs. música\n" +
+                            "  • CTC: blankId real, rango crudo (logits/log_softmax), Top 5 tokens y greedy decode\n" +
+                            "  • Viterbi DP: % <blank> argmax vs. Viterbi, avgLogProb y recorte de islas vocales"
                     }
                     Box(
                         modifier = Modifier

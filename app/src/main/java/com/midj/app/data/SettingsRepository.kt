@@ -64,6 +64,51 @@ enum class KaraokeDefaultMode(val id: String, val labelEs: String, val labelEn: 
     }
 }
 
+enum class SeparationProfile(
+    val id: String,
+    val labelEs: String,
+    val overlapRatio: Float,
+    val overlapLabel: String,
+    val stepLabel: String,
+) {
+    ULTRA_FAST("ultra_fast", "Ultra rápido", 0.125f, "12.5%", "87.5%"),
+    BALANCED("balanced", "Equilibrado", 0.25f, "25%", "75%"),
+    HIGH_PRECISION("high_precision", "Alta precisión", 0.50f, "50%", "50%");
+
+    companion object {
+        fun fromId(raw: String?): SeparationProfile =
+            entries.firstOrNull { it.id == raw } ?: BALANCED
+    }
+}
+
+enum class OnnxAcceleratorMode(
+    val id: String,
+    val labelEs: String,
+    val descriptionEs: String,
+) {
+    XNNPACK_PURE(
+        id = "xnnpack_pure",
+        labelEs = "XNNPACK puro (4h)",
+        descriptionEs = "Recomendado Android 15+ · CPU ARM64 estable sin APIs obsoletas",
+    ),
+    NNAPI_FP16_EXPERIMENTAL(
+        id = "nnapi_fp16",
+        labelEs = "NNAPI + XNNPACK (4h)",
+        descriptionEs = "Experimental · Intenta NNAPI FP16 con respaldo silencioso a XNNPACK",
+    );
+
+    companion object {
+        fun fromId(raw: String?): OnnxAcceleratorMode =
+            entries.firstOrNull { it.id == raw } ?: XNNPACK_PURE
+    }
+}
+
+data class OfflineAiSettings(
+    val separationProfile: SeparationProfile = SeparationProfile.BALANCED,
+    val onnxAccelerator: OnnxAcceleratorMode = OnnxAcceleratorMode.XNNPACK_PURE,
+    val autoSyncLyricsOnPrepare: Boolean = true,
+)
+
 data class AppearanceSettings(
     val coverStyle: CoverStyle = CoverStyle.AMOLED_PURE,
     val fontScale: AppFontScale = AppFontScale.NORMAL,
@@ -125,6 +170,10 @@ class SettingsRepository(private val context: Context) {
     // v1.4: Motor DSP unificado Karaoke
     private val kKaraokeElasticSweep = booleanPreferencesKey("karaoke_elastic_sweep")
     private val kKaraokeBtLatencyMs = intPreferencesKey("karaoke_bt_latency_ms")
+    // v1.6.3: Motores IA Offline (ONNX)
+    private val kAiSeparationProfile = stringPreferencesKey("ai_separation_profile")
+    private val kAiOnnxAccelerator = stringPreferencesKey("ai_onnx_accelerator")
+    private val kAiAutoSyncOnPrepare = booleanPreferencesKey("ai_auto_sync_on_prepare")
 
     val folderUri: Flow<String?> = context.dataStore.data.map { it[kFolder] }
 
@@ -298,6 +347,29 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setKaraokeBluetoothLatencyMs(ms: Int) {
         context.dataStore.edit { it[kKaraokeBtLatencyMs] = ms.coerceIn(0, 350) }
+    }
+
+    // ---------- v1.6.3: Motores IA Offline (ONNX) ----------
+    val offlineAi: Flow<OfflineAiSettings> = context.dataStore.data.map { p ->
+        OfflineAiSettings(
+            separationProfile = SeparationProfile.fromId(p[kAiSeparationProfile]),
+            onnxAccelerator = OnnxAcceleratorMode.fromId(p[kAiOnnxAccelerator]),
+            autoSyncLyricsOnPrepare = p[kAiAutoSyncOnPrepare] ?: true,
+        )
+    }
+
+    suspend fun offlineAiNow(): OfflineAiSettings = offlineAi.first()
+
+    suspend fun setSeparationProfile(profile: SeparationProfile) {
+        context.dataStore.edit { it[kAiSeparationProfile] = profile.id }
+    }
+
+    suspend fun setOnnxAccelerator(mode: OnnxAcceleratorMode) {
+        context.dataStore.edit { it[kAiOnnxAccelerator] = mode.id }
+    }
+
+    suspend fun setAutoSyncLyricsOnPrepare(enabled: Boolean) {
+        context.dataStore.edit { it[kAiAutoSyncOnPrepare] = enabled }
     }
 
     // ---------- IA y MusicBrainz ----------

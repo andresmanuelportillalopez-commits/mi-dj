@@ -10,16 +10,17 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * Consola de Logs Precisos de IA (Pulsar v1.6.2):
+ * Consola de Logs Precisos de IA con telemetría profunda de redes neuronales (Pulsar v1.6.3):
  *  - Expone un `StateFlow<String>` actualizado en vivo mientras corren los motores ONNX.
  *  - Persiste automáticamente cada cambio en `cacheDir/last_ai_diagnostic.txt` (incluso ante
- *    excepciones o cancelaciones) para auditar rendimiento, proveedores de hardware y coherencia.
+ *    excepciones o cancelaciones) para auditar rendimiento, tensores, balance RMS, salida cruda
+ *    de la red CTC, transcripción greedy, métricas Viterbi DP y recorte de islas vocales.
  */
 class AiDiagnosticsLogger(context: Context) {
 
     private val logFile = File(context.cacheDir, "last_ai_diagnostic.txt")
     private val lock = Any()
-    private val builder = StringBuilder(4096)
+    private val builder = StringBuilder(6144)
 
     private val _report = MutableStateFlow(loadPersisted())
     val report: StateFlow<String> = _report
@@ -32,7 +33,7 @@ class AiDiagnosticsLogger(context: Context) {
         synchronized(lock) {
             builder.setLength(0)
             appendRaw("══════════════════════════════════════════════")
-            appendRaw("PULSAR v1.6.2 · DIAGNÓSTICO IA OFFLINE (ONNX)")
+            appendRaw("PULSAR v1.6.3 · DIAGNÓSTICO IA OFFLINE (ONNX)")
             appendRaw("Fecha: ${nowFull()}")
             appendRaw("Pista: $title (ID=$songId) · Modo: $modeLabel")
             appendRaw("RAM JVM inicio: ${heapSummary()}")
@@ -81,21 +82,26 @@ class AiDiagnosticsLogger(context: Context) {
     }
 
     fun logVocalSeparationStart(
+        modelFileName: String,
         provider: String,
         fallbackReason: String?,
-        dimF: Int,
-        dimT: Int,
+        inputShape: String,
+        outputShape: String,
+        profileLabel: String,
+        overlapLabel: String,
+        stepLabel: String,
         segSamples: Int,
-        overlapPct: Int,
         totalBlocks: Int,
     ) {
         synchronized(lock) {
-            appendLine("[2. SEPARACIÓN VOCAL · UVR-MDX-NET]")
+            appendLine("[2. INSPECCIÓN UVR-MDX-NET · SEPARACIÓN VOCAL]")
+            appendRaw("  • Modelo ONNX    : $modelFileName")
             appendRaw("  • Provider activo: $provider")
             if (!fallbackReason.isNullOrBlank()) {
                 appendRaw("  • Fallback NNAPI : $fallbackReason")
             }
-            appendRaw("  • Tensor / Seg   : [1,4,$dimF,$dimT] · seg=$segSamples muestras · overlap=${overlapPct}% (paso ${100 - overlapPct}%)")
+            appendRaw("  • Tensores IO    : in=$inputShape → out=$outputShape")
+            appendRaw("  • Perfil/Overlap : $profileLabel · overlap=$overlapLabel (paso $stepLabel) · seg=$segSamples muestras")
             appendRaw("  • Bloques totales: $totalBlocks")
             publishLocked()
         }
@@ -103,34 +109,61 @@ class AiDiagnosticsLogger(context: Context) {
 
     fun logVocalSeparationDone(
         blocksProcessed: Int,
+        minBlockMs: Long,
         avgMsPerBlock: Double,
+        maxBlockMs: Long,
         totalInferenceMs: Long,
         audioDurationMs: Long,
+        vocalsRms: Float,
+        instrumentalRms: Float,
+        observedOutputShape: String? = null,
     ) {
         val totalSec = totalInferenceMs / 1000.0
         val xRt = if (totalInferenceMs > 0L) audioDurationMs.toDouble() / totalInferenceMs.toDouble() else 0.0
+        val balanceHint = when {
+            instrumentalRms < 0.005f && vocalsRms > 0.03f -> " ⚠ instrumental casi mudo (¿modelo invertido?)"
+            vocalsRms < 0.003f && instrumentalRms > 0.03f -> " ⚠ voz casi nula (¿pista instrumental o modelo invertido?)"
+            vocalsRms > instrumentalRms * 1.85f && instrumentalRms > 0.005f -> " ⚠ energía vocal muy alta vs. música"
+            else -> " (equilibrio normal)"
+        }
+        val ratio = if (instrumentalRms > 1e-5f) vocalsRms / instrumentalRms else 0f
         synchronized(lock) {
-            appendRaw("  • Procesados     : $blocksProcessed bloques · promedio ${fmt1(avgMsPerBlock)} ms/bloque")
+            if (!observedOutputShape.isNullOrBlank()) {
+                appendRaw("  • Salida real    : out=$observedOutputShape")
+            }
+            appendRaw(
+                "  • Latencia bloque: min=${minBlockMs} ms / prom=${fmt1(avgMsPerBlock)} ms / max=${maxBlockMs} ms ($blocksProcessed bloques)"
+            )
             appendRaw("  • Tiempo total   : ${fmt2(totalSec)} s · Velocidad real: ${fmt2(xRt)}xRT")
+            appendRaw(
+                "  • Balance energía: vocals.wav RMS=${fmt4(vocalsRms)} vs instrumental.wav RMS=${fmt4(instrumentalRms)} " +
+                    "(ratio=${fmt2(ratio.toDouble())})$balanceHint"
+            )
             appendRaw("  • RAM JVM post   : ${heapSummary()}")
             publishLocked()
         }
     }
 
     fun logCtcStart(
+        modelFileName: String,
         provider: String,
         fallbackReason: String?,
+        vocabSize: Int,
+        blankId: Int,
+        blankSymbol: String,
         totalChunks: Int,
         audioDurationMs: Long,
         totalLines: Int,
         totalWords: Int,
     ) {
         synchronized(lock) {
-            appendLine("[3. ALINEACIÓN FORZADA · CTC]")
+            appendLine("[3. INSPECCIÓN ALINEADOR CTC]")
+            appendRaw("  • Modelo ONNX    : $modelFileName")
             appendRaw("  • Provider activo: $provider")
             if (!fallbackReason.isNullOrBlank()) {
                 appendRaw("  • Fallback NNAPI : $fallbackReason")
             }
+            appendRaw("  • Vocabulario    : vocab.json=$vocabSize tokens · blankId=$blankId (símbolo «$blankSymbol»)")
             appendRaw("  • Audio vocals   : ${formatDurationMs(audioDurationMs)} · $totalChunks fragmentos de 24 s (streaming)")
             appendRaw("  • Letra entrada  : $totalLines líneas · $totalWords palabras")
             publishLocked()
@@ -142,7 +175,15 @@ class AiDiagnosticsLogger(context: Context) {
         inferenceMs: Long,
         viterbiMs: Long,
         totalFrames: Int,
-        blankPct: Float,
+        outputVocabV: Int,
+        blankResolution: CtcViterbiAligner.BlankTokenResolution,
+        rawMin: Float,
+        rawMax: Float,
+        rawMean: Float,
+        rawIsLogSoftmax: Boolean,
+        topTokens: List<CtcViterbiAligner.TokenShare>,
+        greedyTranscript: String,
+        viterbiMetrics: CtcViterbiAligner.ViterbiAlignmentMetrics,
         firstWordMs: Long?,
         lastWordMs: Long?,
         audioDurationMs: Long,
@@ -154,10 +195,35 @@ class AiDiagnosticsLogger(context: Context) {
         } else {
             "sin palabras"
         }
+        val vocabCheck = if (blankResolution.vocabMatchesOutput) {
+            "OK (V=$outputVocabV == vocab=${blankResolution.vocabSize})"
+        } else {
+            "⚠ DESAJUSTE (V=$outputVocabV != vocab=${blankResolution.vocabSize})"
+        }
+        val rawKind = if (rawIsLogSoftmax) "log_softmax (ya normalizado)" else "logits crudos (aplicado log_softmax)"
+        val topTokensStr = if (topTokens.isEmpty()) {
+            "sin datos"
+        } else {
+            topTokens.joinToString(", ") { t -> "${t.symbol}=${fmt1(t.percentage.toDouble())}%" }
+        }
+        val greedyDisplay = if (greedyTranscript.isBlank()) "(vacío / solo blanks)" else "\"$greedyTranscript\""
+
         synchronized(lock) {
+            appendRaw("  • Tensor salida  : [1, $totalFrames, $outputVocabV] · Validación vocab: $vocabCheck")
+            appendRaw("  • Token <blank>  : blankId=${blankResolution.blankId} («${blankResolution.symbol}»)")
+            appendRaw(
+                "  • Salida cruda   : min=${fmt3(rawMin)} / max=${fmt3(rawMax)} / media=${fmt3(rawMean)} · formato=$rawKind"
+            )
+            appendRaw("  • topTokens      : $topTokensStr")
+            appendRaw("  • Greedy (~80c)  : $greedyDisplay")
             appendRaw("  • Inferencia ONNX: ${fmt2(infSec)} s ($chunksProcessed fragmentos · ${fmt2(xRt)}xRT)")
-            appendRaw("  • Viterbi DP     : $viterbiMs ms ($totalFrames fotogramas)")
-            appendRaw("  • Salud modelo   : ${fmt1(blankPct.toDouble())}% frames <blank> · Rango cubierto: $rangeStr")
+            appendRaw(
+                "  • Viterbi DP     : $viterbiMs ms ($totalFrames frames) · " +
+                    "argmax <blank>=${fmt1(viterbiMetrics.argmaxBlankPct.toDouble())}% vs " +
+                    "Viterbi <blank>=${fmt1(viterbiMetrics.viterbiBlankPct.toDouble())}% · " +
+                    "avgLogProb=${fmt3(viterbiMetrics.avgLogProb)}"
+            )
+            appendRaw("  • Rango cubierto : $rangeStr")
             appendRaw("  • RAM JVM post   : ${heapSummary()}")
             publishLocked()
         }
@@ -176,7 +242,10 @@ class AiDiagnosticsLogger(context: Context) {
             appendLine("[4. AUDITORÍA DE COHERENCIA Y RECORTE VOCAL]")
             appendRaw("  • Cobertura      : $alignedLines/$totalLines líneas · $alignedWords/$totalWords palabras")
             appendRaw("  • Energía RMS    : noiseFloor=${fmt4(stats.noiseFloorRms)} · threshold=${fmt4(stats.thresholdRms)}")
-            appendRaw("  • Recorte vocal  : ${stats.trimmedWordsCount} palabras recortadas (${stats.totalMsTrimmed} ms limpiados)")
+            appendRaw(
+                "  • Recorte vocal  : ${stats.trimmedWordsCount} palabras recortadas " +
+                    "(${stats.totalMsTrimmed} ms limpiados · ${stats.islandSplitsCount} islas vocales aisladas)"
+            )
             appendRaw("  • Promedio/pal.  : $avgWordMs ms")
             if (stats.longWordAlerts.isEmpty() && anomalousGaps.isEmpty()) {
                 appendRaw("  • Alertas        : Ninguna (coherencia óptima)")
@@ -279,8 +348,14 @@ class AiDiagnosticsLogger(context: Context) {
             return String.format(Locale.US, "%02d:%02d.%02d", mins, secs, cs)
         }
 
+        fun formatTensorShape(shape: LongArray?): String {
+            if (shape == null || shape.isEmpty()) return "[]"
+            return shape.joinToString(prefix = "[", postfix = "]", separator = ",")
+        }
+
         private fun fmt1(v: Double): String = String.format(Locale.US, "%.1f", v)
         private fun fmt2(v: Double): String = String.format(Locale.US, "%.2f", v)
+        private fun fmt3(v: Float): String = String.format(Locale.US, "%.3f", v)
         private fun fmt4(v: Float): String = String.format(Locale.US, "%.4f", v)
     }
 }

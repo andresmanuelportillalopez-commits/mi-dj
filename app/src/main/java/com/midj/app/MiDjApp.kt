@@ -27,8 +27,8 @@ class MiDjApp : Application() {
     val runLog: AnalysisRunLog by lazy { AnalysisRunLog(this) }
     val aiModels: AiModelManager by lazy { AiModelManager(this) }
     val aiDiagnostics: AiDiagnosticsLogger by lazy { AiDiagnosticsLogger(this) }
-    val vocalSeparator: VocalSeparatorEngine by lazy { VocalSeparatorEngine(this, aiModels, aiDiagnostics) }
-    val forcedAligner: ForcedLyricsAligner by lazy { ForcedLyricsAligner(db, aiModels, aiDiagnostics) }
+    val vocalSeparator: VocalSeparatorEngine by lazy { VocalSeparatorEngine(this, aiModels, aiDiagnostics, settings) }
+    val forcedAligner: ForcedLyricsAligner by lazy { ForcedLyricsAligner(db, aiModels, aiDiagnostics, settings) }
     val stemMixer: KaraokeStemMixAudioProcessor by lazy { KaraokeStemMixAudioProcessor() }
     val dspProcessor: DspAudioProcessor by lazy { DspAudioProcessor() }
     val equalizer: EqualizerController by lazy { EqualizerController(settings, dspProcessor) }

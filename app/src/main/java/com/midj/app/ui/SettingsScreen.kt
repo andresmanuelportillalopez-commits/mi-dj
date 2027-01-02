@@ -89,6 +89,8 @@ import com.midj.app.data.AppFontScale
 import com.midj.app.data.AppLanguage
 import com.midj.app.data.CoverStyle
 import com.midj.app.data.KaraokeDefaultMode
+import com.midj.app.data.OnnxAcceleratorMode
+import com.midj.app.data.SeparationProfile
 import com.midj.core.theme.AccentMode
 import kotlin.math.roundToInt
 
@@ -124,6 +126,7 @@ fun SettingsScreen(
     val reviewCount by vm.reviewCount.collectAsState()
     val lyricsCacheCount by vm.lyricsCacheCount.collectAsState()
     val ai by vm.aiSettings.collectAsState()
+    val offlineAi by vm.offlineAiSettings.collectAsState()
     val aiModels by vm.aiModels.collectAsState()
     val stemCache by vm.stemCache.collectAsState()
     val aiDiagnosticsReport by vm.aiDiagnosticsReport.collectAsState()
@@ -505,6 +508,77 @@ fun SettingsScreen(
                                 },
                             )
                         }
+
+                        HorizontalDivider(color = Color(0xFF1F2429))
+
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                "Perfil de separación",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                "Controla el solapamiento (overlap) entre bloques de UVR-MDX-NET: menor overlap procesa más rápido; mayor overlap reduce artefactos en bordes.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                SeparationProfile.entries.forEach { profile ->
+                                    FilterChip(
+                                        selected = offlineAi.separationProfile == profile,
+                                        onClick = { vm.setSeparationProfile(profile) },
+                                        label = { Text("${profile.labelEs} (${profile.overlapLabel})") },
+                                    )
+                                }
+                            }
+                        }
+
+                        HorizontalDivider(color = Color(0xFF1F2429))
+
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                "Acelerador ONNX",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                offlineAi.onnxAccelerator.descriptionEs,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                OnnxAcceleratorMode.entries.forEach { mode ->
+                                    FilterChip(
+                                        selected = offlineAi.onnxAccelerator == mode,
+                                        onClick = { vm.setOnnxAccelerator(mode) },
+                                        label = {
+                                            Text(
+                                                if (mode == OnnxAcceleratorMode.XNNPACK_PURE) {
+                                                    "${mode.labelEs} · Rec."
+                                                } else {
+                                                    "${mode.labelEs} · Exp."
+                                                }
+                                            )
+                                        },
+                                    )
+                                }
+                            }
+                        }
+
+                        HorizontalDivider(color = Color(0xFF1F2429))
+
+                        SettingsSwitchRow(
+                            title = "Auto-sincronizar letra al preparar pista",
+                            subtitle = "Al terminar la separación vocal, ejecuta automáticamente el alineador CTC palabra por palabra si está descargado.",
+                            checked = offlineAi.autoSyncLyricsOnPrepare,
+                            onCheckedChange = vm::setAutoSyncLyricsOnPrepare,
+                        )
 
                         HorizontalDivider(color = Color(0xFF1F2429))
 

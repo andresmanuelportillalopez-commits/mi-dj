@@ -105,6 +105,7 @@ import com.midj.app.ai.VocalSeparationState
 import com.midj.app.lyrics.VocalTunerState
 import com.midj.app.ui.theme.LocalAccentColor
 import com.midj.core.audio.HarmonicMatchState
+import com.midj.core.audio.StemMixPreset
 import com.midj.core.lyrics.KaraokeTimeline
 import com.midj.core.lyrics.KaraokeTimelineState
 import com.midj.core.lyrics.LrcLine
@@ -387,6 +388,7 @@ fun formatOffsetSeconds(offsetMs: Long): String {
 /**
  * MODO ESTUDIO PRO (v1.3 Parte 2) — Layout de precisión en 9 bloques sobre `#050507`, sin scroll torpe.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun KaraokeStudioProView(
     trackId: Long,
@@ -411,6 +413,7 @@ fun KaraokeStudioProView(
     stemsReadyForTrack: Boolean,
     isStemModeActive: Boolean,
     stemVocalGain: Float,
+    stemInstrumentalGain: Float,
     separationState: VocalSeparationState,
     alignmentState: ForcedAlignmentState,
     onBack: () -> Unit,
@@ -434,6 +437,8 @@ fun KaraokeStudioProView(
     onCancelAlignment: () -> Unit,
     onOpenAiLogs: () -> Unit,
     onStemVocalGainChange: (Float) -> Unit,
+    onStemInstrumentalGainChange: (Float) -> Unit,
+    onApplyStemMixPreset: (StemMixPreset) -> Unit,
 ) {
     val accent = LocalAccentColor.current
     val waveformBars = remember(trackId, durationMs) {
@@ -1093,8 +1098,36 @@ fun KaraokeStudioProView(
                 )
             }
 
-            // Deslizador real VOZ ORIGINAL (0%–100%) cuando los stems de la pista actual están activos
-            if (isStemModeActive) {
+            // Cuando los stems estén listos: 4 presets rápidos + deslizadores independientes VOZ ORIGINAL y MÚSICA / INSTRUMENTAL
+            if (stemsReadyForTrack) {
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    StemMixPreset.entries.forEach { preset ->
+                        val active = isStemModeActive && preset.matches(stemVocalGain, stemInstrumentalGain)
+                        Surface(
+                            onClick = { onApplyStemMixPreset(preset) },
+                            shape = RoundedCornerShape(8.dp),
+                            color = if (active) accent.copy(alpha = 0.18f) else StudioCardBg,
+                            border = BorderStroke(
+                                1.dp,
+                                if (active) accent else StudioCardBorder,
+                            ),
+                        ) {
+                            Text(
+                                text = preset.labelEs,
+                                fontSize = 10.sp,
+                                fontWeight = if (active) FontWeight.Bold else FontWeight.SemiBold,
+                                color = if (active) accent else Color.White.copy(alpha = 0.86f),
+                                maxLines = 1,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            )
+                        }
+                    }
+                }
+
                 CompactMixerRow(
                     icon = Icons.Filled.RecordVoiceOver,
                     label = "VOZ ORIGINAL",
@@ -1102,15 +1135,23 @@ fun KaraokeStudioProView(
                     accentColor = accent,
                     onValueChange = onStemVocalGainChange,
                 )
+                CompactMixerRow(
+                    icon = Icons.Filled.MusicNote,
+                    label = "MÚSICA / INSTRUMENTAL",
+                    value = stemInstrumentalGain,
+                    accentColor = accent,
+                    onValueChange = onStemInstrumentalGainChange,
+                )
+            } else {
+                CompactMixerRow(
+                    icon = Icons.Filled.MusicNote,
+                    label = "MÚSICA",
+                    value = musicVolume,
+                    accentColor = accent,
+                    onValueChange = onMusicVolumeChange,
+                )
             }
 
-            CompactMixerRow(
-                icon = Icons.Filled.MusicNote,
-                label = "MÚSICA",
-                value = musicVolume,
-                accentColor = accent,
-                onValueChange = onMusicVolumeChange,
-            )
             CompactMixerRow(
                 icon = Icons.Filled.Mic,
                 label = "SENSIBILIDAD",
@@ -1418,19 +1459,20 @@ private fun CompactMixerRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(28.dp),
+            .height(26.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Icon(icon, null, tint = StudioMuted, modifier = Modifier.size(16.dp))
+        Icon(icon, null, tint = StudioMuted, modifier = Modifier.size(15.dp))
         Text(
             text = label,
-            fontSize = 10.sp,
+            fontSize = 9.sp,
             fontWeight = FontWeight.Bold,
             color = Color.White.copy(alpha = 0.88f),
-            letterSpacing = 0.6.sp,
-            modifier = Modifier.width(82.dp),
+            letterSpacing = 0.3.sp,
+            modifier = Modifier.width(118.dp),
             maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
         SlimAccentSlider(
             value = clamped,

@@ -5,6 +5,7 @@ import ai.onnxruntime.OrtEnvironment
 import android.os.SystemClock
 import com.midj.app.data.AppDatabase
 import com.midj.app.data.LyricsEntity
+import com.midj.app.data.SettingsRepository
 import com.midj.core.lyrics.CtcViterbiAligner
 import com.midj.core.lyrics.LrcLine
 import com.midj.core.lyrics.LrcParser
@@ -41,20 +42,21 @@ data class ForcedAlignmentState(
 )
 
 /**
- * Motor de Alineación Forzada palabra por palabra (CTC Forced Aligner sobre `vocals.wav`) — Pulsar v1.6.2:
+ * Motor de Alineación Forzada palabra por palabra (CTC Forced Aligner sobre `vocals.wav`) — Pulsar v1.6.3:
  *  - Lee `cacheDir/karaoke_stems/<songId>/vocals.wav` **por fragmentos en streaming** con
  *    `RandomAccessFile`, calculando al vuelo la envolvente RMS vocal cada `20 ms` (antes de la
- *    normalización media-0/varianza-1) para recortar silencios en palabras estiradas.
- *  - Carga el modelo ONNX vía [OnnxSessionFactory] (`NNAPI + XNNPACK` 4 hilos con fallback seguro
- *    a `XNNPACK + CPU (4h)`), siempre por ruta de archivo, y cierra `OrtSession` antes de Viterbi DP.
- *  - Aplica [CtcViterbiAligner.trimAlignedLinesByVocalEnergy] para limpiar silencios residuales
- *    respetando duración mínima `>= 140 ms`, audita coherencia en [AiDiagnosticsLogger] y guarda el
- *    Enhanced LRC definitivo en Room (`isManualSelection = true`, `offsetMs = 0L`).
+ *    normalización media-0/varianza-1) para recortar silencios e islas vocales en palabras estiradas.
+ *  - Detecta el `blankId` real desde `vocab.json` (`<pad>`, `<blank>`, `blank`, `|` o `0`) validando
+ *    la correspondencia exacta con `[1, T, V]` y registra telemetría profunda (rango crudo, detección
+ *    `log_softmax` vs `logits`, Top 5 tokens, transcripción greedy y métricas de Viterbi DP).
+ *  - Carga el modelo ONNX vía [OnnxSessionFactory] respetando el acelerador elegido (`XNNPACK puro`
+ *    o `NNAPI FP16 + XNNPACK`), siempre por ruta de archivo, y cierra `OrtSession` antes de Viterbi DP.
  */
 class ForcedLyricsAligner(
     private val db: AppDatabase,
     private val modelManager: AiModelManager,
     private val diagnostics: AiDiagnosticsLogger,
+    private val settings: SettingsRepository,
 ) {
     companion object {
         const val CTC_SAMPLE_RATE = 16_000
@@ -63,6 +65,7 @@ class ForcedLyricsAligner(
         private const val CHUNK_SAMPLES = CTC_SAMPLE_RATE * CHUNK_SECONDS
         private const val MAX_AUDIO_SECONDS = 900 // 15 min
         private const val ANOMALOUS_GAP_MS = 25_000L
+        private const val RAW_SAMPLE_ROWS_FOR_FORMAT_CHECK = 20
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -108,6 +111,7 @@ class ForcedLyricsAligner(
         activeJob?.cancel()
         activeJob = scope.launch {
             var currentPhase = "Inicio alineación CTC"
+            val aiPrefs = settings.offlineAiNow()
             val labelTitle = songTitle.ifBlank {
                 runCatching { db.library().track(songId)?.title }.getOrNull().orEmpty().ifBlank { "Canción #$songId" }
             }
@@ -143,7 +147,7 @@ class ForcedLyricsAligner(
                     line.split(Regex("""\s+""")).count { it.isNotEmpty() }
                 }
 
-                // 2. Cargar vocabulario CTC desde vocab.json
+                // 2. Cargar vocabulario CTC desde vocab.json y resolver blankId inicial
                 currentPhase = "Carga de vocab.json CTC"
                 val vocabFile = modelManager.vocabFile(slot)
                 val vocabJsonText = if (vocabFile != null && vocabFile.isFile) {
@@ -151,7 +155,8 @@ class ForcedLyricsAligner(
                 } else {
                     AiModelManager.DEFAULT_CTC_VOCAB_JSON
                 }
-                val (vocab, blankId) = parseVocab(vocabJsonText)
+                val vocab = parseVocabMap(vocabJsonText)
+                val initialBlankRes = CtcViterbiAligner.detectBlankToken(vocab)
                 ensureActive()
 
                 // 3. Inspeccionar encabezado de vocals.wav (0 MB en RAM) y preparar lectura por fragmentos
@@ -173,10 +178,20 @@ class ForcedLyricsAligner(
 
                 // 4. Inferencia CTC ONNX leyendo vocals.wav por fragmentos de 24 s + cálculo RMS 20 ms
                 currentPhase = "Carga sesión CTC"
+                val modelFile = modelManager.modelFile(slot)
                 val env = OrtEnvironment.getEnvironment()
                 val allLogProbs = ArrayList<FloatArray>()
                 val rmsAccumulator = FloatGrowable((total16kSamples / RMS_FRAME_SAMPLES) + 16)
                 var inferenceMs = 0L
+                var observedVocabV = 0
+
+                // Estadísticas de salida cruda de la red neuronal
+                var rawMin = Float.POSITIVE_INFINITY
+                var rawMax = Float.NEGATIVE_INFINITY
+                var rawSum = 0.0
+                var rawCount = 0L
+                val rawFormatSamples = ArrayList<FloatArray>(RAW_SAMPLE_ROWS_FOR_FORMAT_CHECK)
+                var detectedAlreadyLogSoftmax: Boolean? = null
 
                 RandomAccessFile(stems.vocalsWav, "r").use { raf ->
                     val wavReader = StreamingWavMono16kReader(raf, wavMeta)
@@ -184,13 +199,18 @@ class ForcedLyricsAligner(
 
                     OnnxSessionFactory.create(
                         env = env,
-                        modelFile = modelManager.modelFile(slot),
+                        modelFile = modelFile,
+                        accelerator = aiPrefs.onnxAccelerator,
                         threads = OnnxSessionFactory.DEFAULT_INTRA_OP_THREADS,
                     ).use { managed ->
                         currentPhase = "Inferencia CTC (${managed.activeProvider})"
                         diagnostics.logCtcStart(
+                            modelFileName = modelFile.name,
                             provider = managed.activeProvider,
                             fallbackReason = managed.fallbackReason,
+                            vocabSize = vocab.size,
+                            blankId = initialBlankRes.blankId,
+                            blankSymbol = initialBlankRes.symbol,
                             totalChunks = totalChunks,
                             audioDurationMs = audioDurationMs.toLong(),
                             totalLines = rawLines.size,
@@ -225,11 +245,33 @@ class ForcedLyricsAligner(
                                     val framesT = outShape.getOrNull(1)?.toInt() ?: 0
                                     val vocabV = outShape.getOrNull(2)?.toInt() ?: 0
                                     if (framesT > 0 && vocabV > 0) {
+                                        if (observedVocabV == 0) observedVocabV = vocabV
                                         if (logitRow.size != vocabV) logitRow = FloatArray(vocabV)
                                         val fb = outTensor.floatBuffer
                                         for (t in 0 until framesT) {
                                             fb.get(logitRow)
-                                            allLogProbs.add(CtcViterbiAligner.logSoftmaxFrame(logitRow))
+                                            for (v in 0 until vocabV) {
+                                                val rv = logitRow[v]
+                                                if (rv.isFinite()) {
+                                                    if (rv < rawMin) rawMin = rv
+                                                    if (rv > rawMax) rawMax = rv
+                                                    rawSum += rv.toDouble()
+                                                    rawCount++
+                                                }
+                                            }
+                                            if (rawFormatSamples.size < RAW_SAMPLE_ROWS_FOR_FORMAT_CHECK) {
+                                                rawFormatSamples += logitRow.copyOf()
+                                                if (rawFormatSamples.size == RAW_SAMPLE_ROWS_FOR_FORMAT_CHECK) {
+                                                    detectedAlreadyLogSoftmax =
+                                                        CtcViterbiAligner.isAlreadyLogSoftmax(rawFormatSamples)
+                                                }
+                                            }
+                                            val rowLogProb = if (detectedAlreadyLogSoftmax == true) {
+                                                logitRow.copyOf()
+                                            } else {
+                                                CtcViterbiAligner.logSoftmaxFrame(logitRow)
+                                            }
+                                            allLogProbs.add(rowLogProb)
                                         }
                                     }
                                 }
@@ -251,27 +293,42 @@ class ForcedLyricsAligner(
                     error("El modelo CTC no devolvió probabilidades de fotograma válidas.")
                 }
 
-                // 5. Ejecutar Viterbi DP sobre logProbs[T][V] (con OrtSession ya cerrada)
+                // 5. Validar blankId contra la dimensión real V del tensor [1, T, V] y ejecutar Viterbi DP
                 currentPhase = "Viterbi DP + Recorte por energía vocal"
                 _state.value = _state.value.copy(
                     progress = 0.88f,
                     stageLabel = "Calculando y refinando marcas por palabra…",
                 )
                 val logProbsArray = allLogProbs.toTypedArray()
+                val actualVocabV = observedVocabV.takeIf { it > 0 } ?: logProbsArray[0].size
+                val blankRes = CtcViterbiAligner.detectBlankToken(vocab, outputVocabSize = actualVocabV)
+                val rawIsLogSoftmax = detectedAlreadyLogSoftmax
+                    ?: CtcViterbiAligner.isAlreadyLogSoftmax(rawFormatSamples)
+                val rawMean = if (rawCount > 0L) (rawSum / rawCount.toDouble()).toFloat() else 0f
+                val safeRawMin = if (rawMin.isFinite()) rawMin else 0f
+                val safeRawMax = if (rawMax.isFinite()) rawMax else 0f
+
+                val topTokens = CtcViterbiAligner.computeTopTokens(logProbsArray, vocab, topN = 5)
+                val greedyTranscript = CtcViterbiAligner.greedyDecode(
+                    logProbs = logProbsArray,
+                    vocab = vocab,
+                    blankId = blankRes.blankId,
+                    maxChars = 80,
+                )
+
                 val frameDurationMs = audioDurationMs / logProbsArray.size.toDouble()
                 val viterbiStartMs = SystemClock.elapsedRealtime()
-                val rawAligned = CtcViterbiAligner.alignLines(
+                val alignedResult = CtcViterbiAligner.alignLinesWithMetrics(
                     rawLines = rawLines,
                     logProbs = logProbsArray,
                     vocab = vocab,
-                    blankId = blankId,
+                    blankId = blankRes.blankId,
                     frameDurationMs = frameDurationMs,
                     baseOffsetMs = 0L,
                 )
                 val viterbiMs = (SystemClock.elapsedRealtime() - viterbiStartMs).coerceAtLeast(1L)
-                val blankPct = CtcViterbiAligner.computeBlankFrameRatio(logProbsArray, blankId)
 
-                // 6. Recorte de palabras estiradas por energía vocal RMS (20 ms por fotograma)
+                // 6. Recorte de palabras estiradas e islas vocales por energía vocal RMS (20 ms/frame)
                 val frameRms = rmsAccumulator.toFloatArray()
                 val rmsFrameDurationMs = if (frameRms.isNotEmpty()) {
                     audioDurationMs / frameRms.size.toDouble()
@@ -279,7 +336,7 @@ class ForcedLyricsAligner(
                     CtcViterbiAligner.DEFAULT_FRAME_DURATION_MS
                 }
                 val (trimmedAligned, trimStats) = CtcViterbiAligner.trimAlignedLinesByVocalEnergy(
-                    lines = rawAligned,
+                    lines = alignedResult.lines,
                     frameRms = frameRms,
                     frameDurationMs = rmsFrameDurationMs,
                     minWordDurationMs = CtcViterbiAligner.MIN_TRIMMED_WORD_MS,
@@ -294,7 +351,15 @@ class ForcedLyricsAligner(
                     inferenceMs = inferenceMs,
                     viterbiMs = viterbiMs,
                     totalFrames = logProbsArray.size,
-                    blankPct = blankPct,
+                    outputVocabV = actualVocabV,
+                    blankResolution = blankRes,
+                    rawMin = safeRawMin,
+                    rawMax = safeRawMax,
+                    rawMean = rawMean,
+                    rawIsLogSoftmax = rawIsLogSoftmax,
+                    topTokens = topTokens,
+                    greedyTranscript = greedyTranscript,
+                    viterbiMetrics = alignedResult.metrics,
                     firstWordMs = firstWordMs,
                     lastWordMs = lastWordMs,
                     audioDurationMs = audioDurationMs.toLong(),
@@ -392,16 +457,15 @@ class ForcedLyricsAligner(
         }
     }
 
-    private fun parseVocab(jsonText: String): Pair<Map<String, Int>, Int> {
+    private fun parseVocabMap(jsonText: String): Map<String, Int> {
         val obj = runCatching { json.parseToJsonElement(jsonText).jsonObject }.getOrNull()
             ?: json.parseToJsonElement(AiModelManager.DEFAULT_CTC_VOCAB_JSON).jsonObject
-        val map = HashMap<String, Int>(obj.size)
+        val map = LinkedHashMap<String, Int>(obj.size)
         for ((k, v) in obj) {
             val id = v.jsonPrimitive.intOrNull ?: continue
             map[k] = id
         }
-        val blankId = map["<pad>"] ?: map["<blk>"] ?: map["<blank>"] ?: map["[PAD]"] ?: 0
-        return map to blankId
+        return map
     }
 
     private data class WavMeta(

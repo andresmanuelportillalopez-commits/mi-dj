@@ -12,20 +12,23 @@ import java.nio.ByteBuffer
 import kotlin.math.roundToInt
 
 /**
- * AudioProcessor de mezcla en vivo para Modo Karaoke IA (Pulsar v1.6):
+ * AudioProcessor de mezcla en vivo para Modo Karaoke IA (Pulsar v1.6.3):
  *  - Se coloca al inicio de la cadena de ExoPlayer (antes de `audioTap`, `dspProcessor` y `visualizer`).
  *  - Cuando suena una canción normal (`.flac`, `.mp3`, etc.): devuelve `AudioFormat.NOT_SET`
  *    (bypass total de Media3, **0 % CPU**).
  *  - Cuando suena un flujo dual sincronizado (`pulsar-stem://<songId>`, 4 canales PCM 16-bit
  *    `[InstL, InstR, VocL, VocR]`): mezcla cada muestra a estéreo 2 canales con
- *    `StemAudioMixer.mixSample(inst, voc, vocalGain)` y protección anti-clipping en `[-1f, 1f]`.
- *  - Mover el deslizador «VOZ ORIGINAL» (`0%–100%`) surte efecto al instante (~10 ms) sin cortes.
+ *    `StemAudioMixer.mixSample(inst, voc, vocalGain, instrumentalGain)` y protección anti-clipping.
+ *  - Mover «VOZ ORIGINAL» o «MÚSICA / INSTRUMENTAL» (`0%–100%`) surte efecto al instante sin cortes.
  */
 @OptIn(UnstableApi::class)
 class KaraokeStemMixAudioProcessor : BaseAudioProcessor() {
 
     private val _vocalGain = MutableStateFlow(0f)
     val vocalGain: StateFlow<Float> = _vocalGain
+
+    private val _instrumentalGain = MutableStateFlow(1f)
+    val instrumentalGain: StateFlow<Float> = _instrumentalGain
 
     private val _activeStemTrackId = MutableStateFlow(-1L)
     val activeStemTrackId: StateFlow<Long> = _activeStemTrackId
@@ -34,12 +37,30 @@ class KaraokeStemMixAudioProcessor : BaseAudioProcessor() {
     private var liveVocalGain: Float = 0f
 
     @Volatile
+    private var liveInstrumentalGain: Float = 1f
+
+    @Volatile
     private var dualStemStreamActive: Boolean = false
 
     fun setVocalGain(gain: Float) {
         val clamped = gain.coerceIn(0f, 1f)
         liveVocalGain = clamped
         _vocalGain.value = clamped
+    }
+
+    fun setInstrumentalGain(gain: Float) {
+        val clamped = gain.coerceIn(0f, 1f)
+        liveInstrumentalGain = clamped
+        _instrumentalGain.value = clamped
+    }
+
+    fun setStemMix(vocalGain: Float, instrumentalGain: Float) {
+        val vg = vocalGain.coerceIn(0f, 1f)
+        val ig = instrumentalGain.coerceIn(0f, 1f)
+        liveVocalGain = vg
+        liveInstrumentalGain = ig
+        _vocalGain.value = vg
+        _instrumentalGain.value = ig
     }
 
     /** Actualizado automáticamente por `PlaybackService` en cada transición de `MediaItem`. */
@@ -70,7 +91,8 @@ class KaraokeStemMixAudioProcessor : BaseAudioProcessor() {
             return
         }
 
-        val g = liveVocalGain
+        val vg = liveVocalGain
+        val ig = liveInstrumentalGain
         val out = replaceOutputBuffer(frames * 4) // 2 canales * 2 bytes
         for (i in 0 until frames) {
             val instL = inputBuffer.short.toFloat() / 32768f
@@ -78,8 +100,8 @@ class KaraokeStemMixAudioProcessor : BaseAudioProcessor() {
             val vocL = inputBuffer.short.toFloat() / 32768f
             val vocR = inputBuffer.short.toFloat() / 32768f
 
-            val mixL = StemAudioMixer.mixSample(instL, vocL, g)
-            val mixR = StemAudioMixer.mixSample(instR, vocR, g)
+            val mixL = StemAudioMixer.mixSample(instL, vocL, vocalGain = vg, instrumentalGain = ig)
+            val mixR = StemAudioMixer.mixSample(instR, vocR, vocalGain = vg, instrumentalGain = ig)
 
             out.putShort((mixL * 32767f).roundToInt().coerceIn(-32768, 32767).toShort())
             out.putShort((mixR * 32767f).roundToInt().coerceIn(-32768, 32767).toShort())

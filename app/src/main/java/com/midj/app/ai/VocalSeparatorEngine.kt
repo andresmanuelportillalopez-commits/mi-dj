@@ -11,6 +11,8 @@ import android.media.MediaFormat
 import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
+import com.midj.app.data.SeparationProfile
+import com.midj.app.data.SettingsRepository
 import com.midj.core.audio.MdxStftProcessor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -33,6 +35,7 @@ import kotlin.coroutines.coroutineContext
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 /** Estado observable en vivo del proceso de separación vocal offline. */
 data class VocalSeparationState(
@@ -46,27 +49,25 @@ data class VocalSeparationState(
 
 /**
  * Motor de Separación Vocal Offline (`UVR-MDX-NET` vía ONNX Runtime Android) en **streaming en disco**
- * (Pulsar v1.6.2 — aceleración `NNAPI`/`XNNPACK` 4h, overlap rápido 25 %, heap JVM O(1) < 25 MB):
+ * (Pulsar v1.6.3 — aceleración configurable `XNNPACK puro` / `NNAPI FP16`, perfil de overlap
+ * configurable 12.5 % / 25 % / 50 %, telemetría de tensores/latencia/balance RMS y heap O(1)):
  *  - Lee el archivo original (`.flac`, `.mp3`, `.m4a`, `.wav`, `.ogg`) estrictamente en modo
  *    solo lectura (`MediaExtractor` + `MediaCodec`) y escribe PCM estéreo `44,100 Hz` 16-bit en
  *    un archivo temporal `input_44k.pcm` en `cacheDir`.
- *  - Carga el modelo ONNX vía [OnnxSessionFactory] (`NNAPI + XNNPACK` 4 hilos con fallback seguro
- *    a `XNNPACK + CPU (4h)`), siempre por ruta de archivo (memoria nativa C++).
- *  - Ejecuta STFT -> `OrtSession` -> iSTFT segmento por segmento con **overlap 25 %** (paso 75 %)
- *    y ventana cosenoidal solo en bordes de solapamiento, escribiendo directamente en
- *    `instrumental.wav.tmp` y `vocals.wav.tmp`.
- *  - Registra métricas precisas en [AiDiagnosticsLogger].
+ *  - Carga el modelo ONNX vía [OnnxSessionFactory] siempre por ruta de archivo (memoria nativa C++),
+ *    cerrando la sesión antes de invocar `onFinished` para no solapar con CTC.
+ *  - Ejecuta STFT -> `OrtSession` -> iSTFT segmento por segmento con ventana cosenoidal solo en
+ *    bordes de solapamiento, escribiendo directamente en `instrumental.wav.tmp` y `vocals.wav.tmp`.
  */
 class VocalSeparatorEngine(
     private val context: Context,
     private val modelManager: AiModelManager,
     private val diagnostics: AiDiagnosticsLogger,
+    private val settings: SettingsRepository,
 ) {
     companion object {
         const val TARGET_SAMPLE_RATE = 44_100
         private const val DEFAULT_HOP_SIZE = 1024
-        private const val OVERLAP_RATIO = 0.25f // 25 % solapamiento -> paso 75 %
-        private const val OVERLAP_PCT = 25
         private const val MAX_DECODE_MINUTES = 15
         private const val MAX_SAMPLES_PER_CHANNEL = TARGET_SAMPLE_RATE * 60 * MAX_DECODE_MINUTES
         private const val STEREO_16_FRAME_BYTES = 4
@@ -117,10 +118,16 @@ class VocalSeparatorEngine(
         activeJob?.cancel()
         activeJob = scope.launch {
             var currentPhase = "Inicio separación vocal"
+            val aiPrefs = settings.offlineAiNow()
+            val modeLabel = if (aiPrefs.autoSyncLyricsOnPrepare) {
+                "Preparar pista (Separación + CTC)"
+            } else {
+                "Preparar pista (solo Separación vocal)"
+            }
             diagnostics.startRun(
                 title = songTitle.ifBlank { "Canción #$songId" },
                 songId = songId,
-                modeLabel = "Preparar pista (Separación + CTC)",
+                modeLabel = modeLabel,
             )
             _state.value = VocalSeparationState(
                 running = true,
@@ -160,7 +167,7 @@ class VocalSeparatorEngine(
                     decodeMs = decodeMeta.decodeMs,
                 )
 
-                // 2. Inferencia UVR-MDX-NET por streaming con aceleración NNAPI/XNNPACK (4 hilos)
+                // 2. Inferencia UVR-MDX-NET por streaming respetando perfil y acelerador ONNX
                 currentPhase = "Carga sesión UVR-MDX-NET"
                 _state.value = _state.value.copy(
                     progress = 0.16f,
@@ -169,13 +176,20 @@ class VocalSeparatorEngine(
                 val modelFile = modelManager.modelFile(slot)
                 val env = OrtEnvironment.getEnvironment()
 
-                val writtenFrames = OnnxSessionFactory.create(env, modelFile, OnnxSessionFactory.DEFAULT_INTRA_OP_THREADS).use { managed ->
+                val writtenFrames = OnnxSessionFactory.create(
+                    env = env,
+                    modelFile = modelFile,
+                    accelerator = aiPrefs.onnxAccelerator,
+                    threads = OnnxSessionFactory.DEFAULT_INTRA_OP_THREADS,
+                ).use { managed ->
                     currentPhase = "Inferencia UVR-MDX-NET (${managed.activeProvider})"
                     runMdxStreamingOverlapAdd(
                         env = env,
                         session = managed.session,
+                        modelFileName = modelFile.name,
                         activeProvider = managed.activeProvider,
                         fallbackReason = managed.fallbackReason,
+                        profile = aiPrefs.separationProfile,
                         rawInputPcm = rawInputPcm,
                         totalFrames = decodeMeta.totalFrames,
                         audioDurationMs = audioDurationMs,
@@ -255,13 +269,15 @@ class VocalSeparatorEngine(
 
     /**
      * Ejecuta inferencia UVR-MDX-NET por segmentos en **streaming directo desde/hacia disco**
-     * con overlap rápido del **25 %** (paso = 75 % del segmento) y fundido cosenoidal en bordes.
+     * usando el [profile] configurado (overlap 12.5 % / 25 % / 50 %) y fundido cosenoidal en bordes.
      */
     private suspend fun runMdxStreamingOverlapAdd(
         env: OrtEnvironment,
         session: OrtSession,
+        modelFileName: String,
         activeProvider: String,
         fallbackReason: String?,
+        profile: SeparationProfile,
         rawInputPcm: File,
         totalFrames: Int,
         audioDurationMs: Long,
@@ -271,11 +287,13 @@ class VocalSeparatorEngine(
         onProgress: (Float) -> Unit,
     ): Int {
         val inputName = session.inputNames.first()
-        val info = session.inputInfo[inputName]?.info as? TensorInfo
-        val rawShape = info?.shape ?: longArrayOf(1L, 4L, 3072L, 256L)
+        val outputName = session.outputNames.firstOrNull()
+        val inInfo = session.inputInfo[inputName]?.info as? TensorInfo
+        val outInfo = outputName?.let { session.outputInfo[it]?.info as? TensorInfo }
+        val rawInShape = inInfo?.shape ?: longArrayOf(1L, 4L, 3072L, 256L)
 
-        val dimF = rawShape.getOrNull(2)?.toInt()?.takeIf { it > 0 } ?: 3072
-        val dimT = rawShape.getOrNull(3)?.toInt()?.takeIf { it > 0 } ?: 256
+        val dimF = rawInShape.getOrNull(2)?.toInt()?.takeIf { it > 0 } ?: 3072
+        val dimT = rawInShape.getOrNull(3)?.toInt()?.takeIf { it > 0 } ?: 256
         val nFft = when (dimF) {
             2048 -> 4096
             3072 -> 6144
@@ -285,11 +303,10 @@ class VocalSeparatorEngine(
 
         val stft = MdxStftProcessor(nFft = nFft, hopSize = DEFAULT_HOP_SIZE, dimF = dimF, dimT = dimT)
         val segLen = stft.segmentSamples
-        // Overlap rápido del 25 % (paso = 75 % del segmento)
-        val overlap = (segLen * OVERLAP_RATIO).toInt().coerceIn(DEFAULT_HOP_SIZE, segLen / 2)
+        val overlap = (segLen * profile.overlapRatio).toInt().coerceIn(DEFAULT_HOP_SIZE, segLen / 2)
         val step = (segLen - overlap).coerceAtLeast(DEFAULT_HOP_SIZE)
 
-        // Ventana de fundido cosenoidal/Hann aplicada exclusivamente sobre los bordes de solapamiento (25 %)
+        // Ventana de fundido cosenoidal/Hann aplicada exclusivamente sobre los bordes de solapamiento
         val fadeWindow = FloatArray(segLen) { i ->
             when {
                 i < overlap -> (0.5 - 0.5 * cos(PI * i / overlap)).toFloat()
@@ -307,13 +324,20 @@ class VocalSeparatorEngine(
         }
         val numSegs = segStarts.size.coerceAtLeast(1)
 
+        val tensorShape = longArrayOf(1L, 4L, dimF.toLong(), dimT.toLong())
+        val inputShapeStr = AiDiagnosticsLogger.formatTensorShape(tensorShape)
+        val declaredOutShapeStr = AiDiagnosticsLogger.formatTensorShape(outInfo?.shape ?: tensorShape)
+
         diagnostics.logVocalSeparationStart(
+            modelFileName = modelFileName,
             provider = activeProvider,
             fallbackReason = fallbackReason,
-            dimF = dimF,
-            dimT = dimT,
+            inputShape = inputShapeStr,
+            outputShape = declaredOutShapeStr,
+            profileLabel = profile.labelEs,
+            overlapLabel = profile.overlapLabel,
+            stepLabel = profile.stepLabel,
             segSamples = segLen,
-            overlapPct = OVERLAP_PCT,
             totalBlocks = numSegs,
         )
 
@@ -327,7 +351,6 @@ class VocalSeparatorEngine(
         val accW = FloatArray(segLen)
         val tensorBuf = FloatArray(stft.tensorElementCount)
         val stftWork = stft.createWorkBuffers()
-        val tensorShape = longArrayOf(1L, 4L, dimF.toLong(), dimT.toLong())
 
         val ioReadBuf = ByteArray(64 * 1024)
         val instChunk = ByteArray(16 * 1024)
@@ -337,6 +360,12 @@ class VocalSeparatorEngine(
 
         val totalStartMs = SystemClock.elapsedRealtime()
         var accBlockMs = 0L
+        var minBlockMs = Long.MAX_VALUE
+        var maxBlockMs = 0L
+        var instSumSq = 0.0
+        var vocSumSq = 0.0
+        var rmsFramesCount = 0L
+        var observedOutShapeStr: String? = null
 
         RandomAccessFile(rawInputPcm, "r").use { pcmRaf ->
             BufferedOutputStream(FileOutputStream(tmpInst), 64 * 1024).use { instOut ->
@@ -370,6 +399,9 @@ class VocalSeparatorEngine(
                         OnnxTensor.createTensor(env, FloatBuffer.wrap(tensorBuf), tensorShape).use { tensor ->
                             session.run(mapOf(inputName to tensor)).use { results ->
                                 val outTensor = results[0] as OnnxTensor
+                                if (observedOutShapeStr == null) {
+                                    observedOutShapeStr = AiDiagnosticsLogger.formatTensorShape(outTensor.info.shape)
+                                }
                                 val fb = outTensor.floatBuffer
                                 val rem = fb.remaining()
                                 if (rem == tensorBuf.size) {
@@ -398,7 +430,7 @@ class VocalSeparatorEngine(
                             accW[i] += w
                         }
 
-                        // Emitir inmediatamente el bloque definitivo directo a disco
+                        // Emitir inmediatamente el bloque definitivo directo a disco y acumular RMS global
                         val emitCount = if (segIdx < numSegs - 1) minOf(step, copyCount) else copyCount
                         var chunkOff = 0
                         for (i in 0 until emitCount) {
@@ -420,6 +452,10 @@ class VocalSeparatorEngine(
                                 iL = (origSegL[i] - mL).coerceIn(-1f, 1f)
                                 iR = (origSegR[i] - mR).coerceIn(-1f, 1f)
                             }
+
+                            instSumSq += iL.toDouble() * iL.toDouble() + iR.toDouble() * iR.toDouble()
+                            vocSumSq += vL.toDouble() * vL.toDouble() + vR.toDouble() * vR.toDouble()
+                            rmsFramesCount++
 
                             val qiL = (iL * 32767f).roundToInt().coerceIn(-32768, 32767)
                             val qiR = (iR * 32767f).roundToInt().coerceIn(-32768, 32767)
@@ -459,7 +495,10 @@ class VocalSeparatorEngine(
                         accR.fill(0f, carryLen, segLen)
                         accW.fill(0f, carryLen, segLen)
 
-                        accBlockMs += (SystemClock.elapsedRealtime() - blockStart)
+                        val blockElapsed = (SystemClock.elapsedRealtime() - blockStart).coerceAtLeast(1L)
+                        accBlockMs += blockElapsed
+                        if (blockElapsed < minBlockMs) minBlockMs = blockElapsed
+                        if (blockElapsed > maxBlockMs) maxBlockMs = blockElapsed
                         onProgress((segIdx + 1).toFloat() / numSegs.toFloat())
                     }
 
@@ -470,11 +509,20 @@ class VocalSeparatorEngine(
         }
 
         val totalMs = (SystemClock.elapsedRealtime() - totalStartMs).coerceAtLeast(1L)
+        val denom = (rmsFramesCount * 2L).coerceAtLeast(1L).toDouble()
+        val instRms = sqrt(instSumSq / denom).toFloat()
+        val vocRms = sqrt(vocSumSq / denom).toFloat()
+
         diagnostics.logVocalSeparationDone(
             blocksProcessed = numSegs,
+            minBlockMs = if (minBlockMs == Long.MAX_VALUE) 0L else minBlockMs,
             avgMsPerBlock = accBlockMs.toDouble() / numSegs.toDouble(),
+            maxBlockMs = maxBlockMs,
             totalInferenceMs = totalMs,
             audioDurationMs = audioDurationMs,
+            vocalsRms = vocRms,
+            instrumentalRms = instRms,
+            observedOutputShape = observedOutShapeStr?.takeIf { it != declaredOutShapeStr },
         )
         return writtenFrames
     }

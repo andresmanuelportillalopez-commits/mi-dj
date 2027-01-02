@@ -55,13 +55,17 @@ class PlaybackService : MediaSessionService() {
         const val ACTION_TOGGLE_SHUFFLE = "com.midj.app.ACTION_TOGGLE_SHUFFLE"
         const val ACTION_CYCLE_REPEAT = "com.midj.app.ACTION_CYCLE_REPEAT"
         const val ACTION_SET_KARAOKE_STEM_MODE = "com.midj.app.ACTION_SET_KARAOKE_STEM_MODE"
+        const val ACTION_SET_KARAOKE_STEM_MIX = "com.midj.app.ACTION_SET_KARAOKE_STEM_MIX"
         const val EXTRA_TRACK_ID = "track_id"
         const val EXTRA_STEM_ENABLED = "stem_enabled"
+        const val EXTRA_VOCAL_GAIN = "vocal_gain"
+        const val EXTRA_INSTRUMENTAL_GAIN = "instrumental_gain"
         const val EXTRA_ORIGINAL_URI = "original_uri"
 
         private val CMD_TOGGLE_SHUFFLE = SessionCommand(ACTION_TOGGLE_SHUFFLE, Bundle.EMPTY)
         private val CMD_CYCLE_REPEAT = SessionCommand(ACTION_CYCLE_REPEAT, Bundle.EMPTY)
         private val CMD_SET_KARAOKE_STEM_MODE = SessionCommand(ACTION_SET_KARAOKE_STEM_MODE, Bundle.EMPTY)
+        private val CMD_SET_KARAOKE_STEM_MIX = SessionCommand(ACTION_SET_KARAOKE_STEM_MIX, Bundle.EMPTY)
     }
 
     override fun onCreate() {
@@ -178,6 +182,7 @@ class PlaybackService : MediaSessionService() {
                         .add(CMD_TOGGLE_SHUFFLE)
                         .add(CMD_CYCLE_REPEAT)
                         .add(CMD_SET_KARAOKE_STEM_MODE)
+                        .add(CMD_SET_KARAOKE_STEM_MIX)
                         .build()
                     return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
                         .setAvailableSessionCommands(sessionCommands)
@@ -205,9 +210,20 @@ class PlaybackService : MediaSessionService() {
                             refreshNotificationButtons()
                             return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
                         }
+                        ACTION_SET_KARAOKE_STEM_MIX -> {
+                            val vg = args.getFloat(EXTRA_VOCAL_GAIN, app.stemMixer.vocalGain.value)
+                            val ig = args.getFloat(EXTRA_INSTRUMENTAL_GAIN, app.stemMixer.instrumentalGain.value)
+                            app.stemMixer.setStemMix(vocalGain = vg, instrumentalGain = ig)
+                            return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+                        }
                         ACTION_SET_KARAOKE_STEM_MODE -> {
                             val trackId = args.getLong(EXTRA_TRACK_ID, -1L)
                             val enableStem = args.getBoolean(EXTRA_STEM_ENABLED, false)
+                            if (args.containsKey(EXTRA_VOCAL_GAIN) || args.containsKey(EXTRA_INSTRUMENTAL_GAIN)) {
+                                val vg = args.getFloat(EXTRA_VOCAL_GAIN, app.stemMixer.vocalGain.value)
+                                val ig = args.getFloat(EXTRA_INSTRUMENTAL_GAIN, app.stemMixer.instrumentalGain.value)
+                                app.stemMixer.setStemMix(vocalGain = vg, instrumentalGain = ig)
+                            }
                             val idx = exoPlayer.currentMediaItemIndex
                             if (idx in 0 until exoPlayer.mediaItemCount) {
                                 val current = exoPlayer.getMediaItemAt(idx)
